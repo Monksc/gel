@@ -90,12 +90,18 @@ impl Query for Nest {
             Some(expression) => Some(eval_number(data, expression, "Nest.spacing")? as f32),
             None => None,
         };
+        // Handed over in degrees, which is what jagua-rs's `import_item`
+        // expects - it calls `to_radians` on them itself. Converting here as
+        // well meant 90 arrived as 1.57 degrees, so a part that only fits
+        // turned on its side was never turned and spilled onto a sheet of
+        // its own. `[0]` hid it: zero radians is zero degrees, and that is
+        // the only rotation the layout programs use today.
         let rotations: Vec<f32> = self
             .rotations
             .clone()
             .unwrap_or_else(|| vec![0.0])
             .into_iter()
-            .map(|degrees| (degrees as f32).to_radians())
+            .map(|degrees| degrees as f32)
             .collect();
 
         // One nest item per shape index; group entries are flattened, so
@@ -353,6 +359,49 @@ mod tests {
                     frame.max().x <= 10.0 + 1e-6 && frame.max().y <= 10.0 + 1e-6,
                     "part runs past the sheet at {:?}", frame.max());
             }
+        }
+    }
+
+    /// The regression: a rotation given in degrees must be applied as that
+    /// many degrees. A 2x1 part does not fit a 1.5" wide sheet lying down,
+    /// and does fit standing up - so if the 90 is honoured there is one
+    /// sheet, and if it is quietly scaled down to 1.57 degrees there are two.
+    #[test]
+    fn a_rotation_is_in_degrees() {
+        fn wide_part_at(y: f64) -> geo::Polygon {
+            polygon![
+                (x: 0.0, y: y), (x: 2.0, y: y),
+                (x: 2.0, y: y + 1.0), (x: 0.0, y: y + 1.0)
+            ]
+        }
+
+        let mut data = Data::from(vec![wide_part_at(0.0), wide_part_at(50.0)]);
+
+        data.query(vec![Instruction::Nest(Nest {
+            get_group: "main".into(),
+            set_group: "sheets".into(),
+            set_sheets_group: None,
+            sheet_width: "1.5".into(),
+            sheet_height: "5".into(),
+            spacing: None,
+            rotations: Some(vec![90.0]),
+        })])
+        .expect("nest should succeed");
+
+        use geo::BoundingRect;
+        let groups = data.groups.lock().unwrap();
+        let shapes = data.shapes.lock().unwrap();
+        assert_eq!(
+            groups["sheets"].len(),
+            1,
+            "both parts fit one sheet once they are stood on end",
+        );
+        for &i in groups["sheets"][0].iter() {
+            let frame = shapes[i].bounding_rect().unwrap();
+            assert!(
+                (frame.width() - 1.0).abs() < 1e-3
+                    && (frame.height() - 2.0).abs() < 1e-3,
+                "part was not turned: {} x {}", frame.width(), frame.height());
         }
     }
 
