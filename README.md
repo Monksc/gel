@@ -40,6 +40,12 @@ evaluated against a context the program itself populates:
           "sheet_width": "stock", "sheet_height": "stock", "spacing": "0.125"}}
 ```
 
+`Nest` keeps the gap between parts and the margin at the stock edge apart:
+`spacing` is what is held between one part and the next, `padding` is what
+is kept clear inside the sheet edge, and `padding_left` / `padding_right` /
+`padding_top` / `padding_bottom` override one edge where it differs. Padding
+defaults to nothing, so a part may run out to the sheet edge.
+
 Group names are templates too, so a loop can write somewhere different each
 pass — `"sheet-{n}"`, `"output/plate{n + 1}.svg"`.
 

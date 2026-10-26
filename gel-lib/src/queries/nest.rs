@@ -53,8 +53,25 @@ pub struct Nest {
     /// Expression, in drawing units.
     pub sheet_height: String,
     /// Expression. Gap held between parts - kerf plus handling clearance.
+    /// This is the gap between one part and the next, and nothing else:
+    /// what is kept clear at the stock edge is `padding`.
     #[serde(default)]
     pub spacing: Option<String>,
+    /// Expression. Stock kept clear inside every sheet edge - clamp room,
+    /// a plate border, the bit of a sheet the machine cannot reach.
+    /// Defaults to 0, which lets a part run out to the edge.
+    #[serde(default)]
+    pub padding: Option<String>,
+    /// Expressions. One edge's padding, where it differs from the rest.
+    /// Each falls back to `padding`, and `padding` to 0.
+    #[serde(default)]
+    pub padding_left: Option<String>,
+    #[serde(default)]
+    pub padding_right: Option<String>,
+    #[serde(default)]
+    pub padding_top: Option<String>,
+    #[serde(default)]
+    pub padding_bottom: Option<String>,
     /// Orientations a part may be placed at, in degrees. Defaults to `[0]`
     /// (no rotation), matching how these sheets are cut today.
     #[serde(default)]
@@ -89,6 +106,26 @@ impl Query for Nest {
         let spacing = match &self.spacing {
             Some(expression) => Some(eval_number(data, expression, "Nest.spacing")? as f32),
             None => None,
+        };
+        let padding = match &self.padding {
+            Some(expression) => Some(eval_number(data, expression, "Nest.padding")? as f32),
+            None => None,
+        };
+        let padding_left = match &self.padding_left {
+            Some(expression) => eval_number(data, expression, "Nest.padding_left")? as f32,
+            None => padding.unwrap_or(0.0),
+        };
+        let padding_right = match &self.padding_right {
+            Some(expression) => eval_number(data, expression, "Nest.padding_right")? as f32,
+            None => padding.unwrap_or(0.0),
+        };
+        let padding_top = match &self.padding_top {
+            Some(expression) => eval_number(data, expression, "Nest.padding_top")? as f32,
+            None => padding.unwrap_or(0.0),
+        };
+        let padding_bottom = match &self.padding_bottom {
+            Some(expression) => eval_number(data, expression, "Nest.padding_bottom")? as f32,
+            None => padding.unwrap_or(0.0),
         };
         // Handed over in degrees, which is what jagua-rs's `import_item`
         // expects - it calls `to_radians` on them itself. Converting here as
@@ -147,6 +184,33 @@ impl Query for Nest {
             items
         };
 
+        // The gap between parts and the margin at the stock edge are two
+        // different things, and jagua-rs only takes one number. It enforces
+        // `spacing` by inflating every item by half of it and deflating the
+        // container by the same, so a real part edge always comes to rest a
+        // whole `spacing` inside whatever rectangle it is handed - edge
+        // margin it was never asked for, pinned to the part-to-part gap.
+        //
+        // So the rectangle is the sheet inset by `padding` and let back out
+        // by `spacing`: the deflation then lands exactly `padding` inside
+        // the real stock, which is the margin that was asked for. With no
+        // spacing it is simply the sheet inset by the padding, and with no
+        // padding - the default - a part may run out to the sheet edge,
+        // which is what the stock allows.
+        //
+        // Pinning the two together is not free. A 5.875" sign fits twice
+        // into a 12" sheet with 0.125" between them (11.875"); charge that
+        // 0.125" at each edge as well and it needs 12.125", so a job nests
+        // one row deep and takes seven sheets where four would hold it.
+        //
+        // Negative is fine and meant: padding wider than the spacing shrinks
+        // the rectangle instead of growing it.
+        let spacing_at_edge = spacing.unwrap_or(0.0);
+        let grow_left = spacing_at_edge - padding_left;
+        let grow_right = spacing_at_edge - padding_right;
+        let grow_top = spacing_at_edge - padding_top;
+        let grow_bottom = spacing_at_edge - padding_bottom;
+
         let ext_instance = ExtBPInstance {
             name: format!("{get_group}->{set_group}"),
             items,
@@ -154,10 +218,10 @@ impl Query for Nest {
                 base: ExtContainer {
                     id: 0,
                     shape: ExtShape::Rectangle {
-                        x_min: 0.0,
-                        y_min: 0.0,
-                        width: sheet_width,
-                        height: sheet_height,
+                        x_min: -grow_left,
+                        y_min: -grow_bottom,
+                        width: sheet_width + grow_left + grow_right,
+                        height: sheet_height + grow_bottom + grow_top,
                     },
                     zones: vec![],
                 },
@@ -290,6 +354,11 @@ mod tests {
             sheet_width: "10".into(),
             sheet_height: "10".into(),
             spacing: Some("0.125".into()),
+            padding: None,
+            padding_left: None,
+            padding_right: None,
+            padding_top: None,
+            padding_bottom: None,
             rotations: None,
         })])
         .expect("nest should succeed");
@@ -318,6 +387,11 @@ mod tests {
             sheet_width: "1.2".into(),
             sheet_height: "1.2".into(),
             spacing: None,
+            padding: None,
+            padding_left: None,
+            padding_right: None,
+            padding_top: None,
+            padding_bottom: None,
             rotations: None,
         })])
         .expect("nest should succeed");
@@ -342,6 +416,213 @@ mod tests {
             sheet_width: "10".into(),
             sheet_height: "10".into(),
             spacing: None,
+            padding: None,
+            padding_left: None,
+            padding_right: None,
+            padding_top: None,
+            padding_bottom: None,
+            rotations: None,
+        })])
+        .expect("nest should succeed");
+
+        use geo::BoundingRect;
+        let groups = data.groups.lock().unwrap();
+        let shapes = data.shapes.lock().unwrap();
+        for slot in &groups["sheets"] {
+            for &i in slot {
+                let frame = shapes[i].bounding_rect().unwrap();
+                assert!(
+                    frame.min().x >= -1e-6 && frame.min().y >= -1e-6,
+                    "part starts off the sheet at {:?}", frame.min());
+                assert!(
+                    frame.max().x <= 10.0 + 1e-6 && frame.max().y <= 10.0 + 1e-6,
+                    "part runs past the sheet at {:?}", frame.max());
+            }
+        }
+    }
+
+    /// The regression: `spacing` is the gap between parts, not a margin
+    /// around the stock. Two rows of 5.875" with 0.125" between them is
+    /// 11.875", which fits a 12" sheet; charge that 0.125" at each edge as
+    /// well and it needs 12.125" and costs a second sheet.
+    ///
+    /// Four parts, not two: two sit side by side in one row either way
+    /// (15.865" across a 19" sheet), so a two-part case passes whatever the
+    /// edge does and proves nothing. Four is the smallest number that
+    /// forces a second row and so can tell the two behaviours apart.
+    #[test]
+    fn spacing_is_not_charged_against_the_sheet_edge() {
+        fn part_at(y: f64) -> geo::Polygon {
+            polygon![
+                (x: 0.0, y: y), (x: 7.87, y: y),
+                (x: 7.87, y: y + 5.875), (x: 0.0, y: y + 5.875)
+            ]
+        }
+
+        let mut data = Data::from(vec![
+            part_at(0.0),
+            part_at(50.0),
+            part_at(100.0),
+            part_at(150.0),
+        ]);
+
+        data.query(vec![Instruction::Nest(Nest {
+            get_group: "main".into(),
+            set_group: "sheets".into(),
+            set_sheets_group: None,
+            sheet_width: "19".into(),
+            sheet_height: "12".into(),
+            spacing: Some("0.125".into()),
+            padding: None,
+            padding_left: None,
+            padding_right: None,
+            padding_top: None,
+            padding_bottom: None,
+            rotations: Some(vec![0.0]),
+        })])
+        .expect("nest should succeed");
+
+        let groups = data.groups.lock().unwrap();
+        assert_eq!(
+            groups["sheets"].len(),
+            1,
+            "two rows of two fit one 12\" sheet with 0.125\" between them",
+        );
+    }
+
+    /// Padding is the margin at the stock edge, and it is its own number:
+    /// clamp room, a plate border, the strip the machine cannot reach.
+    #[test]
+    fn padding_keeps_parts_off_every_sheet_edge() {
+        let mut data = Data::from(vec![
+            unit_square_at(0.0, 0.0),
+            unit_square_at(50.0, 50.0),
+            unit_square_at(100.0, 100.0),
+        ]);
+
+        data.query(vec![Instruction::Nest(Nest {
+            get_group: "main".into(),
+            set_group: "sheets".into(),
+            set_sheets_group: None,
+            sheet_width: "10".into(),
+            sheet_height: "10".into(),
+            spacing: None,
+            padding: Some("1".into()),
+            padding_left: None,
+            padding_right: None,
+            padding_top: None,
+            padding_bottom: None,
+            rotations: None,
+        })])
+        .expect("nest should succeed");
+
+        use geo::BoundingRect;
+        let groups = data.groups.lock().unwrap();
+        let shapes = data.shapes.lock().unwrap();
+        for slot in &groups["sheets"] {
+            for &i in slot {
+                let frame = shapes[i].bounding_rect().unwrap();
+                assert!(
+                    frame.min().x >= 1.0 - 1e-6 && frame.min().y >= 1.0 - 1e-6,
+                    "part is inside the padding at {:?}", frame.min());
+                assert!(
+                    frame.max().x <= 9.0 + 1e-6 && frame.max().y <= 9.0 + 1e-6,
+                    "part is inside the padding at {:?}", frame.max());
+            }
+        }
+    }
+
+    /// One edge may differ from the rest - a sheet clamped down one side
+    /// only. `lbf` packs from the bottom-left, so the first part lands on
+    /// the left padding with nothing under it.
+    #[test]
+    fn padding_can_differ_per_edge() {
+        let mut data = Data::from(vec![unit_square_at(0.0, 0.0)]);
+
+        data.query(vec![Instruction::Nest(Nest {
+            get_group: "main".into(),
+            set_group: "sheets".into(),
+            set_sheets_group: None,
+            sheet_width: "10".into(),
+            sheet_height: "10".into(),
+            spacing: None,
+            padding: None,
+            padding_left: Some("2".into()),
+            padding_right: None,
+            padding_top: None,
+            padding_bottom: None,
+            rotations: None,
+        })])
+        .expect("nest should succeed");
+
+        use geo::BoundingRect;
+        let groups = data.groups.lock().unwrap();
+        let shapes = data.shapes.lock().unwrap();
+        let frame = shapes[groups["sheets"][0][0]].bounding_rect().unwrap();
+        // 0.01" either way: `lbf` packs to its own granularity and lands a
+        // thousandth or two off flush, which is nothing against the 2" this
+        // is telling apart.
+        assert!(
+            (frame.min().x - 2.0).abs() < 0.01,
+            "left padding not held: x starts at {}", frame.min().x);
+        assert!(
+            frame.min().y.abs() < 0.01,
+            "bottom padding was applied and should not be: y starts at {}",
+            frame.min().y);
+    }
+
+    /// Padding defaults to nothing, so a part may run out to the stock
+    /// edge - which is what the sheet allows, and what the laser expects.
+    #[test]
+    fn without_padding_a_part_may_sit_flush_to_the_edge() {
+        let mut data = Data::from(vec![unit_square_at(0.0, 0.0)]);
+
+        data.query(vec![Instruction::Nest(Nest {
+            get_group: "main".into(),
+            set_group: "sheets".into(),
+            set_sheets_group: None,
+            sheet_width: "10".into(),
+            sheet_height: "10".into(),
+            spacing: Some("0.5".into()),
+            padding: None,
+            padding_left: None,
+            padding_right: None,
+            padding_top: None,
+            padding_bottom: None,
+            rotations: None,
+        })])
+        .expect("nest should succeed");
+
+        use geo::BoundingRect;
+        let groups = data.groups.lock().unwrap();
+        let shapes = data.shapes.lock().unwrap();
+        let frame = shapes[groups["sheets"][0][0]].bounding_rect().unwrap();
+        assert!(
+            frame.min().x.abs() < 0.01 && frame.min().y.abs() < 0.01,
+            "spacing was charged at the edge: part starts at {:?}",
+            frame.min());
+    }
+
+    /// Edge-flush is allowed, but nothing may run off the stock.
+    #[test]
+    fn parts_still_stay_on_the_sheet_when_spacing_is_given() {
+        let mut data = Data::from(vec![
+            unit_square_at(0.0, 0.0),
+            unit_square_at(50.0, 50.0),
+        ]);
+
+        data.query(vec![Instruction::Nest(Nest {
+            get_group: "main".into(),
+            set_group: "sheets".into(),
+            set_sheets_group: None,
+            sheet_width: "10".into(),
+            sheet_height: "10".into(),
+            spacing: Some("0.5".into()),
+            padding: None,
+            padding_left: None,
+            padding_right: None,
+            padding_top: None,
+            padding_bottom: None,
             rotations: None,
         })])
         .expect("nest should succeed");
@@ -384,6 +665,11 @@ mod tests {
             sheet_width: "1.5".into(),
             sheet_height: "5".into(),
             spacing: None,
+            padding: None,
+            padding_left: None,
+            padding_right: None,
+            padding_top: None,
+            padding_bottom: None,
             rotations: Some(vec![90.0]),
         })])
         .expect("nest should succeed");
@@ -415,6 +701,11 @@ mod tests {
             sheet_width: "10".into(),
             sheet_height: "10".into(),
             spacing: None,
+            padding: None,
+            padding_left: None,
+            padding_right: None,
+            padding_top: None,
+            padding_bottom: None,
             rotations: None,
         })]);
         assert!(result.is_err(), "nesting an unknown group should fail loudly");
