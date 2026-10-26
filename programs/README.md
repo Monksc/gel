@@ -3,7 +3,7 @@
 Runnable gel programs. These are the real artifact the pipeline consumes —
 what the quote generator will store per layout and hand to AWS.
 
-    gel-cli run programs/all_layouts.json <artwork>.svg
+    gel-cli run programs/demo_layouts.json <artwork>.svg
 
 Output paths are relative to the working directory, so run from the repo root
 and files land in `output/`.
@@ -23,7 +23,7 @@ file that can be logged and re-run exactly.
 
 | | |
 |---|---|
-| `all_layouts.json` | one settings file emitting every layout for a job — cut file, annotated verbose copy, print layer |
+| `demo_layouts.json` | the smallest end-to-end example — splits by area, nests, labels, and emits a cut file, an annotated verbose copy and a print layer |
 | `slider.json` | `Define`/`Call`, `If`, `Assert` and `SetData` — the slider's two corner variants, and nest spacing chosen from the result |
 | `corner_radius_proof.json` | asserts that an inset+outset really is a corner radius — area comes out `12 - (4-pi)r^2` |
 | `dynamic_groups.json` | dynamic group names (`kerf-{n}`), computed slot indexes (`set_index: "n"`) and templated output paths (`sheet{n + 1}.svg`) |

@@ -10,7 +10,7 @@ the program *is* the configuration, so a layout rule can be stored in a
 database, edited in a form, and run unattended.
 
 ```bash
-gel-cli run programs/all_layouts.json drawing.svg
+gel-cli run programs/demo_layouts.json drawing.svg
 ```
 
 ## The model
