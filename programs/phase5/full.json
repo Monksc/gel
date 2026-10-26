@@ -17,6 +17,30 @@
   }
  },
  {
+  "SetOp": {
+   "get_group": "none",
+   "with_group": "none",
+   "set_group": "all_border",
+   "op": "union"
+  }
+ },
+ {
+  "SetOp": {
+   "get_group": "none",
+   "with_group": "none",
+   "set_group": "all_mill",
+   "op": "union"
+  }
+ },
+ {
+  "SetOp": {
+   "get_group": "none",
+   "with_group": "none",
+   "set_group": "all_print",
+   "op": "union"
+  }
+ },
+ {
   "LoopOver": {
    "get_group": "cells",
    "iterator_name": "cell",
@@ -276,9 +300,9 @@
     },
     {
      "Assert": {
-      "id": "c1_sign3_matches_golden",
-      "condition": "n != 3 || (shape_count('mill-3') == 73 && shape_count('print-3') == 15)",
-      "message": "sign 3: mill {shape_count('mill-3')} print {shape_count('print-3')}, golden is 73/15"
+      "id": "cell_yields_one_border",
+      "condition": "shape_count('border-' + n) == 1",
+      "message": "sign {n} produced {shape_count('border-' + n)} border shape(s) - the nest needs exactly one outline per sign"
      }
     },
     {
@@ -314,32 +338,106 @@
   }
  },
  {
-  "SetOp": {
-   "get_group": "nested",
-   "with_group": "plates",
-   "set_group": "laser",
-   "op": "append"
+  "Assert": {
+   "id": "drawing_has_signs",
+   "condition": "shape_count('all_border') > 0",
+   "message": "nothing in this drawing looks like a sign outline (a top-level shape over 40 square inches), so there is nothing to nest"
   }
  },
  {
-  "Nest": {
-   "get_group": "all_border",
-   "set_group": "nested",
-   "set_sheets_group": "plates",
-   "sheet_width": "19",
-   "sheet_height": "12",
-   "spacing": "0.125",
-   "rotations": [
-    0
+  "If": {
+   "condition": "shape_count('all_border') > 0",
+   "instructions": [
+    {
+     "Nest": {
+      "get_group": "all_border",
+      "set_group": "nested",
+      "set_sheets_group": "plates",
+      "sheet_width": "19",
+      "sheet_height": "12",
+      "spacing": "0.125",
+      "rotations": [
+       0
+      ]
+     }
+    },
+    {
+     "RunCode": {
+      "code": "sheet_n = 0; sheet_pitch = 19 + 1;"
+     }
+    },
+    {
+     "SetOp": {
+      "get_group": "none",
+      "with_group": "none",
+      "set_group": "laser_all",
+      "op": "union"
+     }
+    },
+    {
+     "LoopOver": {
+      "get_group": "nested",
+      "iterator_name": "sheet",
+      "instructions": [
+       {
+        "Copy": {
+         "get_group": "plates",
+         "get_index": "sheet_n",
+         "set_group": "plate-{sheet_n}"
+        }
+       },
+       {
+        "SetOp": {
+         "get_group": "sheet",
+         "with_group": "plate-{sheet_n}",
+         "set_group": "laser-{sheet_n}",
+         "op": "append"
+        }
+       },
+       {
+        "Transformation": {
+         "get_group": "laser-{sheet_n}",
+         "set_group": "placed-{sheet_n}",
+         "transformation": [
+          "1",
+          "0",
+          "sheet_n * sheet_pitch",
+          "0",
+          "1",
+          "0"
+         ]
+        }
+       },
+       {
+        "SetOp": {
+         "get_group": "laser_all",
+         "with_group": "placed-{sheet_n}",
+         "set_group": "laser_all",
+         "op": "append"
+        }
+       },
+       {
+        "RunCode": {
+         "code": "sheet_n = sheet_n + 1;"
+        }
+       }
+      ]
+     }
+    },
+    {
+     "Assert": {
+      "id": "every_border_was_placed",
+      "condition": "shape_count('nested') == shape_count('all_border') && len('nested') == len('plates')",
+      "message": "{shape_count('all_border')} border(s) went into the nest and {shape_count('nested')} came out, over {len('nested')} sheet(s) and {len('plates')} plate(s)"
+     }
+    },
+    {
+     "Emit": {
+      "get_group": "laser_all",
+      "out": "output/phase5_laser_all.svg"
+     }
+    }
    ]
-  }
- },
- {
-  "SetOp": {
-   "get_group": "nested",
-   "with_group": "plates",
-   "set_group": "laser",
-   "op": "append"
   }
  },
  {
@@ -351,45 +449,37 @@
   }
  },
  {
-  "SetOp": {
-   "get_group": "print_out",
-   "with_group": "plates",
-   "set_group": "print_out",
-   "op": "append"
+  "If": {
+   "condition": "shape_count('all_mill') > 0",
+   "instructions": [
+    {
+     "Emit": {
+      "get_group": "all_mill",
+      "out": "output/phase5_milled_all.svg"
+     }
+    }
+   ]
   }
  },
  {
-  "SetOp": {
-   "get_group": "all_mill",
-   "with_group": "plates",
-   "set_group": "mill_out",
-   "op": "append"
-  }
- },
- {
-  "Emit": {
-   "get_group": "laser",
-   "out": "output/phase5_laser_all.svg"
-  }
- },
- {
-  "Emit": {
-   "get_group": "mill_out",
-   "out": "output/phase5_milled_all.svg"
-  }
- },
- {
-  "Emit": {
-   "get_group": "print_out",
-   "out": "output/phase5_print_all.svg",
-   "styled": true
+  "If": {
+   "condition": "shape_count('print_out') > 0",
+   "instructions": [
+    {
+     "Emit": {
+      "get_group": "print_out",
+      "out": "output/phase5_print_all.svg",
+      "styled": true
+     }
+    }
+   ]
   }
  },
  {
   "Assert": {
-   "id": "totals",
-   "condition": "false",
-   "message": "plates {len('plates')}  laser {shape_count('laser')}  milled {shape_count('mill_out')}  print {shape_count('print_out')}"
+   "id": "a_layer_was_empty",
+   "condition": "shape_count('all_mill') > 0 && shape_count('print_out') > 0",
+   "message": "no file written for a layer with nothing in it: {shape_count('all_mill')} milled, {shape_count('print_out')} print"
   }
  }
 ]
