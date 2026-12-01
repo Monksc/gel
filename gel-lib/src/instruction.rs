@@ -25,6 +25,7 @@ pub enum Instruction {
     GroupBy(GroupBy),
     Transformation(Transformation),
     Kerning(Kerning),
+    KerningExact(KerningExact),
     LoopOver(LoopOver<Instruction>),
     If(If),
     While(While),
@@ -71,8 +72,10 @@ pub fn profile_report() -> Vec<(&'static str, usize, Duration)> {
     let Some(counts) = profile.as_ref() else {
         return Vec::new();
     };
-    let mut rows: Vec<(&'static str, usize, Duration)> =
-        counts.iter().map(|(name, (n, d))| (*name, *n, *d)).collect();
+    let mut rows: Vec<(&'static str, usize, Duration)> = counts
+        .iter()
+        .map(|(name, (n, d))| (*name, *n, *d))
+        .collect();
     rows.sort_by(|a, b| b.2.cmp(&a.2));
     rows
 }
@@ -115,6 +118,7 @@ impl Instruction {
             Instruction::GroupBy(q) => q.query(data),
             Instruction::Transformation(q) => q.query(data),
             Instruction::Kerning(q) => q.query(data),
+            Instruction::KerningExact(q) => q.query(data),
             Instruction::LoopOver(q) => q.query(data),
             Instruction::If(q) => q.query(data),
             Instruction::While(q) => q.query(data),
@@ -149,6 +153,7 @@ impl Instruction {
             Instruction::GroupBy(_) => "GroupBy",
             Instruction::Transformation(_) => "Transformation",
             Instruction::Kerning(_) => "Kerning",
+            Instruction::KerningExact(_) => "KerningExact",
             Instruction::LoopOver(_) => "LoopOver",
             Instruction::If(_) => "If",
             Instruction::While(_) => "While",

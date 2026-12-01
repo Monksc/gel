@@ -19,6 +19,8 @@ pub use transformation::*;
 pub mod kerning;
 pub use kerning::*;
 
+pub mod kerning_exact;
+
 pub mod sort;
 pub use sort::*;
 
