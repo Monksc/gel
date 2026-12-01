@@ -13,12 +13,21 @@ use crate::*;
 ///
 /// Written because the 3DM layout programs ask this question in JavaScript,
 /// once per shape, once per face - and per-shape JavaScript is the floor
-/// that no amount of tuning gets under. Measured on a 19 987-shape drawing:
-/// a `Filter` whose body is `i == 5` costs 2.5us a shape, one that calls
-/// `frame(i)` costs 14.1us (building the six-property JS object is ~9.4us of
-/// that), and the real containment body costs 34.7us. Same question in Rust
-/// is a bounding-box compare at ~0.015us. On one job that is ~70s of a 75s
-/// run.
+/// that no amount of tuning gets under. On a 19 987-shape drawing that
+/// containment `Filter` was ~70s of a 75s run; the same question in Rust is
+/// a bounding-box compare at ~0.015us, and 101 calls of it cost 0.20s.
+///
+/// Once `Filter` stopped re-parsing its source per shape, the same job went
+/// 9.1s with the filter and 2.7s with this - so the instruction is still
+/// worth having, and for a reason that does not decay: a `Filter` pays for
+/// the *length* of its source, a longer predicate costing more per shape,
+/// while this costs the same whatever it is asked.
+///
+/// Beware of the measurement that is easy to take here. Timing two filter
+/// bodies against each other times their parse cost as much as their work,
+/// because the bodies are different lengths of source; that is how an
+/// earlier version of this comment came to blame the ~9.4us on building the
+/// frame object. Vary one thing.
 ///
 /// Deliberately bounding boxes, not true geometric containment: it is what
 /// the JavaScript it replaces compared, so a program swapping one for the
