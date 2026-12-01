@@ -15,3 +15,5 @@ pub use save_svg::*;
 
 pub mod svg_filter;
 pub use svg_filter::*;
+
+pub mod trace;

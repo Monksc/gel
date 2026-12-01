@@ -33,14 +33,55 @@ impl<T: Query> Query for LoopOver<T> {
 
         let iterator_name = self.iterator_name.clone();
 
-        for group in groups.clone() {
+        let total = groups.len();
+        let traced = crate::trace::enabled();
+        let loop_started = std::time::Instant::now();
+
+        for (index, group) in groups.clone().into_iter().enumerate() {
+            let iter_started = std::time::Instant::now();
+            let rss_before = if traced { crate::trace::rss_kb() } else { 0 };
+
             {
                 let mut data_groups = data.groups.lock().unwrap();
                 data_groups.insert(iterator_name.clone(), vec![group]);
             }
 
-            for instruction in &mut self.instructions {
-                instruction.query(data)?;
+            for (step, instruction) in self.instructions.iter_mut().enumerate() {
+                if crate::trace::level() >= 2 {
+                    let step_started = std::time::Instant::now();
+                    let step_rss = crate::trace::rss_kb();
+                    instruction.query(data)?;
+                    eprintln!(
+                        "TRACE   loop={} iter={}/{} step={} ms={} rss_mb={}->{}",
+                        get_group,
+                        index + 1,
+                        total,
+                        step,
+                        step_started.elapsed().as_millis(),
+                        step_rss / 1024,
+                        crate::trace::rss_kb() / 1024,
+                    );
+                } else {
+                    instruction.query(data)?;
+                }
+            }
+
+            if traced {
+                let (shapes, names, entries) = crate::trace::store(data);
+                eprintln!(
+                    "TRACE loop={} iter={}/{} ms={} elapsed_s={:.1} rss_mb={}->{} \
+shapes={} groups={} idx={}",
+                    get_group,
+                    index + 1,
+                    total,
+                    iter_started.elapsed().as_millis(),
+                    loop_started.elapsed().as_secs_f64(),
+                    rss_before / 1024,
+                    crate::trace::rss_kb() / 1024,
+                    shapes,
+                    names,
+                    entries,
+                );
             }
         }
 

@@ -90,10 +90,21 @@ impl Query for While {
                 ));
             }
             count += 1;
+            let traced = crate::trace::enabled()
+                .then(|| (crate::trace::rss_kb(), std::time::Instant::now()));
             for instruction in self.instructions.iter_mut() {
                 instruction
                     .query(data)
                     .map_err(|err| format!("in While (pass {count}) -> {err}"))?;
+            }
+            if let Some((rss_before, started)) = traced {
+                eprintln!(
+                    "TRACE  while pass={} ms={} rss_mb={}->{}",
+                    count,
+                    started.elapsed().as_millis(),
+                    rss_before / 1024,
+                    crate::trace::rss_kb() / 1024,
+                );
             }
         }
         Ok(())
@@ -213,7 +224,9 @@ mod tests {
                     miter_limit: None,
                     join_value: None,
                 }),
-                Instruction::RunCode(RunCode { code: "n = n + 1;".into() }),
+                Instruction::RunCode(RunCode {
+                    code: "n = n + 1;".into(),
+                }),
             ],
         }
         .query(&mut data)
@@ -237,10 +250,15 @@ mod tests {
         let err = While {
             condition: "true".into(),
             max_iterations: 10,
-            instructions: vec![Instruction::RunCode(RunCode { code: "n = n + 1;".into() })],
+            instructions: vec![Instruction::RunCode(RunCode {
+                code: "n = n + 1;".into(),
+            })],
         }
         .query(&mut data)
         .expect_err("an endless loop must fail, not hang a job on AWS");
-        assert!(err.contains("without the condition going false"), "got: {err}");
+        assert!(
+            err.contains("without the condition going false"),
+            "got: {err}"
+        );
     }
 }
