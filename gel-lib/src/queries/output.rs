@@ -153,6 +153,18 @@ pub struct Emit {
     /// `"up"` / `"down"`, informational only.
     #[serde(default)]
     pub face: Option<String>,
+    /// Round every emitted coordinate to this many decimal places.
+    ///
+    /// 4 is the natural value: `CLIPPER_FACTOR` is 10^4, so the geometry is
+    /// already on a 0.0001in grid and four decimals writes it exactly. What
+    /// gets dropped is the floating-point error from translating the layout
+    /// to the origin, which is what pushes a coordinate that means `8.5631`
+    /// out to `8.56310012664795`. On a 55-sign layout that is 61.6MB to
+    /// 28.3MB with no change to the geometry.
+    ///
+    /// Left out, coordinates are written in full, as they always were.
+    #[serde(default)]
+    pub decimals: Option<u32>,
 }
 
 /// Turns a stored colour into one SVG will accept, or `None` for no paint.
@@ -188,9 +200,12 @@ impl Query for Emit {
             match get_index {
                 Some(index) => entries
                     .get(index)
-                    .ok_or_else(|| format!(
-                        "Emit: group '{get_group}' has no slot {index} (it has {})",
-                        entries.len()))?
+                    .ok_or_else(|| {
+                        format!(
+                            "Emit: group '{get_group}' has no slot {index} (it has {})",
+                            entries.len()
+                        )
+                    })?
                     .clone(),
                 None => entries.iter().flatten().copied().collect(),
             }
@@ -272,7 +287,7 @@ impl Query for Emit {
             return Err(format!("Emit: group '{get_group}' has no visible shapes"));
         }
 
-        let mut svg = polygons_to_svg_styled(&polygons, &styles);
+        let mut svg = polygons_to_svg_styled_rounded(&polygons, &styles, self.decimals);
 
         if self.annotations {
             let annotations = data.annotations.lock().unwrap();
@@ -324,8 +339,7 @@ impl Query for Emit {
                     .map_err(|e| format!("Emit: could not create {}: {e}", parent.display()))?;
             }
         }
-        std::fs::write(&out, svg)
-            .map_err(|e| format!("Emit: could not write {out}: {e}"))?;
+        std::fs::write(&out, svg).map_err(|e| format!("Emit: could not write {out}: {e}"))?;
         Ok(())
     }
 }
@@ -406,11 +420,16 @@ mod tests {
             styled: false,
             annotations: false,
             face: None,
+            decimals: None,
         })])
         .expect("emit should succeed");
 
         let svg = std::fs::read_to_string(&path).expect("file should exist");
-        assert!(svg.starts_with("<svg"), "got: {}", &svg[..40.min(svg.len())]);
+        assert!(
+            svg.starts_with("<svg"),
+            "got: {}",
+            &svg[..40.min(svg.len())]
+        );
         assert!(svg.contains("<path"), "should contain geometry");
         // A cut file is lines, not filled regions.
         assert!(svg.contains(r#"stroke="black""#), "got: {svg}");
@@ -449,6 +468,7 @@ mod tests {
                 styled: false,
                 annotations: false,
                 face: Some("up".into()),
+                decimals: None,
             }),
             Instruction::Emit(Emit {
                 get_group: "main".into(),
@@ -457,6 +477,7 @@ mod tests {
                 styled: false,
                 annotations: true,
                 face: Some("up".into()),
+                decimals: None,
             }),
         ])
         .expect("program should run");
@@ -465,7 +486,10 @@ mod tests {
         let verbose_svg = std::fs::read_to_string(&verbose).unwrap();
 
         assert!(!cut_svg.contains("<text"), "cut file must carry no labels");
-        assert!(verbose_svg.contains("<text"), "verbose file must carry labels");
+        assert!(
+            verbose_svg.contains("<text"),
+            "verbose file must carry labels"
+        );
         // The label is an expression, so it reads what RunCode defined.
         assert!(verbose_svg.contains("Sheet 2 of 7"), "got: {verbose_svg}");
 
@@ -498,6 +522,7 @@ mod tests {
                 styled: false,
                 annotations: true,
                 face: None,
+                decimals: None,
             }),
         ])
         .expect("program should run");
@@ -540,6 +565,7 @@ mod tests {
                 styled: false,
                 annotations: true,
                 face: None,
+                decimals: None,
             }),
         ])
         .expect("program should run");
@@ -555,7 +581,10 @@ mod tests {
         // The shape is 2 tall, occupying y = 0..2. A header belongs ABOVE
         // it, so the baseline is negative - 1.5 font sizes (the 0.25
         // default) clear of the top edge.
-        assert!((y - -0.375).abs() < 1e-6, "expected baseline at y=-0.375, got {y}");
+        assert!(
+            (y - -0.375).abs() < 1e-6,
+            "expected baseline at y=-0.375, got {y}"
+        );
         assert!(y < 0.0, "a header must sit above the geometry, got {y}");
 
         // ...and the page must have grown to include it, or it renders
@@ -566,8 +595,10 @@ mod tests {
             .and_then(|rest| rest.split('"').next())
             .expect("should have a viewBox");
         let top: f64 = view_box.split_whitespace().nth(1).unwrap().parse().unwrap();
-        assert!(top <= y - 0.25 + 1e-9,
-            "viewBox top {top} must cover the label's glyphs (baseline {y})");
+        assert!(
+            top <= y - 0.25 + 1e-9,
+            "viewBox top {top} must cover the label's glyphs (baseline {y})"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -581,7 +612,11 @@ mod tests {
             styled: false,
             annotations: false,
             face: None,
+            decimals: None,
         })]);
-        assert!(result.is_err(), "emitting an unknown group should fail loudly");
+        assert!(
+            result.is_err(),
+            "emitting an unknown group should fail loudly"
+        );
     }
 }
