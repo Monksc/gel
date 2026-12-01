@@ -1,4 +1,4 @@
-use boa_engine::{JsValue, Source, js_string, property::Attribute};
+use boa_engine::{JsValue, Script, Source, js_string, property::Attribute};
 use serde::{Deserialize, Serialize};
 
 use crate::*;
@@ -30,6 +30,15 @@ impl Query for Filter {
         let current = data.current_group.clone();
         let previous = current.lock().unwrap().replace(get_group.clone());
 
+        // Parse the code once per Filter, not once per slot. `Context::eval` is
+        // exactly `Script::parse(src, None, ctx)?.evaluate(ctx)` (boa 0.20,
+        // context/mod.rs), and a `Script` keeps its compiled bytecode after the
+        // first `evaluate`, so this is the same code path minus the re-parse
+        // and re-compile. On a 19 987-shape drawing that was ~171 ms per Filter
+        // (issues.md #1 in !Claude!). A parse error still makes every slot
+        // false, as before.
+        let script = Script::parse(Source::from_bytes(&self.code), None, &mut data.context).ok();
+
         let new_group = shapes_indexes
             .iter()
             .enumerate()
@@ -38,7 +47,8 @@ impl Query for Filter {
                     .register_global_property(js_string!("i"), *index, Attribute::all())
                     .expect("property shouldn't exist");
 
-                match data.context.eval(Source::from_bytes(&self.code)) {
+                let Some(script) = &script else { return false };
+                match script.evaluate(&mut data.context) {
                     Ok(JsValue::Boolean(value)) => value,
                     _ => false,
                 }

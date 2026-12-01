@@ -20,6 +20,7 @@ use crate::*;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Instruction {
     Filter(Filter),
+    Inside(Inside),
     Sort(Sort),
     GroupBy(GroupBy),
     Transformation(Transformation),
@@ -109,6 +110,7 @@ impl Instruction {
     fn run(&mut self, data: &mut Data) -> Result<(), String> {
         match self {
             Instruction::Filter(q) => q.query(data),
+            Instruction::Inside(q) => q.query(data),
             Instruction::Sort(q) => q.query(data),
             Instruction::GroupBy(q) => q.query(data),
             Instruction::Transformation(q) => q.query(data),
@@ -142,6 +144,7 @@ impl Instruction {
     pub fn name(&self) -> &'static str {
         match self {
             Instruction::Filter(_) => "Filter",
+            Instruction::Inside(_) => "Inside",
             Instruction::Sort(_) => "Sort",
             Instruction::GroupBy(_) => "GroupBy",
             Instruction::Transformation(_) => "Transformation",

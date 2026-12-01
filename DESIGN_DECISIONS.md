@@ -267,3 +267,77 @@ have 1/8" spacing in between"*, while straight edges may share a cut line. So
 rounding a part's corners **changes its nesting requirement**. Whatever wraps
 this idiom should `SetData` the result (e.g. `{"edges": "radial"}`) and `Nest`
 should read it for spacing.
+
+---
+
+## 5. Performance, and why gel stays single-threaded
+
+Written after a 2026-11-30 review of the layout agents' measurements
+(`!Claude!\issues.md` #1, `tools\research\gel_and_layout_notes.md`), and
+re-measured end to end the same day. This is the reasoning, so the next
+person to look does not re-derive it.
+
+**gel is single-threaded, and barely cares.** The Lambda spike on the real
+C.1 job: 8 cores 63.749 s real / 63.713 s user; pinned to one core,
+64.302 s. **0.9%.** rayon is in the tree through the nester, but the hot
+path was `Offset` in geo_clipper.
+
+**Two different jobs bottleneck in two different places.** C.1-shaped work
+is geometry-bound (`Offset`). The 3DM layouts are JavaScript-bound: on
+Winchester (101 faces, 19 987 shapes) `Filter` was ~99% of a 585 s run,
+because `filter.rs` calls `context.eval(Source::from_bytes(&self.code))`
+*inside* the per-slot loop — boa re-parses and re-compiles the same string
+once per shape. 101 x 36 x 19 987 = ~72.7 million parses. Parsing once per
+`Filter` instead takes that run to **45.9 s** with byte-identical output.
+The same
+pattern is in `sort.rs` (per comparison), `groupby.rs`, `transformation.rs`,
+`function.rs`, `nest.rs`, `expr.rs`, `control.rs`, `run_code.rs`.
+
+**Threads are not the answer, and the reasons are worth keeping:**
+
+1. **Throughput is already parallel one level up.** One process per job, one
+   Lambda invocation per job. Eight jobs on an eight-core box saturate it;
+   splitting each job across cores then adds scheduling overhead and takes
+   nothing off the clock.
+2. **On Lambda you buy cores with memory, and the cheapest point is one
+   vCPU.** 1769 MB = 1 vCPU ran the C.1 job in 102 s at $0.00295; 3008 MB
+   ran it in 87-103 s at $0.0043-0.0050. More cores cost more and returned
+   nothing, because nothing in the job could use them.
+3. **`boa::Context` is not `Send`.** One per thread, each re-registering
+   ~20 native closures.
+4. **Every JS callable locks the shared state.** `fill_color`, `frame`,
+   `area`, `depth` all take `Arc<Mutex<shapes>>` per call (`data.rs:596`
+   onward). Threaded, they would serialize on that mutex - you would be
+   paying for threads to queue.
+
+**If someone revisits this**, the order is: make the shared state read-only
+(`Arc<Vec<_>>`, or `RwLock` where it must stay mutable), one `Context` per
+thread, then measure against the 0.9% above. It is only worth starting if a
+*single* job still takes minutes on otherwise idle cores - which the
+per-face filter storm in `make_3dm_program.ps1` (34 single-shape `Filter`s
+per face, each scanning every shape to identify one) accounts for, and which
+is fixable in that script without touching gel.
+
+**Measured, on the Winchester v9 job, every run byte-identical:**
+
+| program | gel at 5335a18 | + parse once per `Filter` |
+|---|---|---|
+| as `make_3dm_program.ps1` writes it | 585.2 s | 45.9 s |
+| + the 34 per-face `Filter`s given the right `get_group` | 74.4 s | 9.1 s |
+| + `Inside` in place of the containment `Filter` | 11.1 s | **2.7 s** |
+
+585.2 s -> 2.7 s, **217x**. Three independent wins: the parse fix alone is
+13x and needs no change to any saved program; the generator fix alone is
+8x and needs no change to gel; `Inside` is another 3-4x on top and does the
+containment test in Rust, so unlike a `Filter` it cannot slow down when
+someone writes a longer predicate. `Inside` costs ~1.8-2.0 ms per call.
+
+Beware of benchmarking two `Filter` bodies against each other before the
+parse fix is in: their source *lengths* differ, so you measure parse cost
+and read it as work. That mistake is what produced the "~1-3 s" estimate
+`Inside` was first given, against the 6.4 s it actually saves.
+
+**Still cheaper than threads, if more is wanted:** call a compiled
+`JsFunction` instead of re-registering the global `i` per slot, and apply
+the same parse-once fix to `sort.rs`, `groupby.rs` and the rest of the list
+above.

@@ -724,11 +724,16 @@ impl Data {
                                     Some(JsValue::Integer(index1)),
                                     Some(JsValue::Integer(index2)),
                                 ) => {
-                                    if let Some(bounding_rect) = shapes[groups
-                                        [&name.to_std_string_lossy()]
-                                        [*index1 as usize]
-                                        [*index2 as usize]]
-                                        .bounding_rect()
+                                    // Indexed straight through before, so a
+                                    // name or slot that is not there aborted
+                                    // the whole run - the same crash
+                                    // `area()` was already fixed for.
+                                    if let Some(bounding_rect) = groups
+                                        .get(&name.to_std_string_lossy())
+                                        .and_then(|group| group.get(*index1 as usize))
+                                        .and_then(|slot| slot.get(*index2 as usize))
+                                        .and_then(|i| shapes.get(*i))
+                                        .and_then(|shape| shape.bounding_rect())
                                     {
                                         let object = ObjectInitializer::new(context)
                                             .property(
@@ -772,14 +777,18 @@ impl Data {
                                     Some(JsValue::Integer(index)),
                                     None,
                                 ) => {
-                                    if let Some(bounding_rect) = MultiPolygon::new(
-                                        groups[&name.to_std_string_lossy()][*index as usize]
-                                            .iter()
-                                            .map(|index| shapes[*index].clone())
-                                            .collect::<Vec<Polygon>>(),
-                                    )
-                                    .bounding_rect()
-                                    {
+                                    let slot = groups
+                                        .get(&name.to_std_string_lossy())
+                                        .and_then(|group| group.get(*index as usize));
+                                    if let Some(bounding_rect) = slot.and_then(|slot| {
+                                        MultiPolygon::new(
+                                            slot.iter()
+                                                .filter_map(|index| shapes.get(*index))
+                                                .cloned()
+                                                .collect::<Vec<Polygon>>(),
+                                        )
+                                        .bounding_rect()
+                                    }) {
                                         let object = ObjectInitializer::new(context)
                                             .property(
                                                 js_string!("height"),

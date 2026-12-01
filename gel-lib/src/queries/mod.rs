@@ -10,6 +10,9 @@ pub use loop_over::*;
 pub mod filter;
 pub use filter::*;
 
+pub mod inside;
+pub use inside::*;
+
 pub mod transformation;
 pub use transformation::*;
 
