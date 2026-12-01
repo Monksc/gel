@@ -336,11 +336,16 @@ mod tests {
         ]
     }
 
-    /// geo_clipper works in integers scaled by `CLIPPER_FACTOR` (2^15), so
-    /// results land within ~1/32768 (0.00003in) of the exact value - three
-    /// orders of magnitude finer than the 0.004in offsets these ops are used
+    /// geo_clipper works in integers scaled by `CLIPPER_FACTOR` (10^4), so
+    /// results land within ~1/10000 (0.0001in) of the exact value - still an
+    /// order of magnitude finer than the 0.004in offsets these ops are used
     /// for, but not exact.
-    const CLIPPER_EPSILON: f64 = 1e-4;
+    ///
+    /// Held at 5x the quantum rather than 1x. The factor used to be 2^15,
+    /// where this 1e-4 was already 3.3x the grid; keeping the same kind of
+    /// margin on a coarser grid means moving it, or a result half a unit out
+    /// fails a test that is not actually asserting anything wrong.
+    const CLIPPER_EPSILON: f64 = 5e-4;
 
     fn frame_of(data: &Data, group: &str) -> (f64, f64, f64, f64) {
         use geo::BoundingRect;
@@ -510,17 +515,25 @@ mod tests {
             miter_limit: None,
             join_value: None,
         })]);
-        assert!(result.is_err(), "undefined value should fail, not silently offset by 0");
+        assert!(
+            result.is_err(),
+            "undefined value should fail, not silently offset by 0"
+        );
     }
 
     /// A unit error here is silent: the wrong scaling still produces a
-    /// plausible-looking polygon, just at 32768x the intended smoothness.
+    /// plausible-looking polygon, just at `CLIPPER_FACTOR`x the intended
+    /// smoothness.
     /// Shape counts cannot catch it - arc tolerance changes vertices per
     /// shape, not how many shapes there are - so these assert on points.
     fn offset_point_count(arc_tolerance: &str) -> usize {
         let square = geo::Polygon::new(
             geo::LineString::from(vec![
-                (0.0_f64, 0.0_f64), (6.0, 0.0), (6.0, 2.0), (0.0, 2.0), (0.0, 0.0),
+                (0.0_f64, 0.0_f64),
+                (6.0, 0.0),
+                (6.0, 2.0),
+                (0.0, 2.0),
+                (0.0, 0.0),
             ]),
             vec![],
         );
@@ -562,8 +575,14 @@ mod tests {
         let mid = offset_point_count("0.0001");
         let coarse = offset_point_count("0.001");
 
-        assert!(fine > mid, "0.01 thou should beat 0.1 thou: {fine} vs {mid}");
-        assert!(mid > coarse, "0.1 thou should beat 1 thou: {mid} vs {coarse}");
+        assert!(
+            fine > mid,
+            "0.01 thou should beat 0.1 thou: {fine} vs {mid}"
+        );
+        assert!(
+            mid > coarse,
+            "0.1 thou should beat 1 thou: {mid} vs {coarse}"
+        );
 
         // Monotonicity alone does NOT catch a dropped CLIPPER_FACTOR -
         // measured, the unscaled values are still ordered (15849 > 14693 >
@@ -610,7 +629,11 @@ mod tests {
     fn a_miter_join_needs_no_arc_tolerance() {
         let square = geo::Polygon::new(
             geo::LineString::from(vec![
-                (0.0_f64, 0.0_f64), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0),
+                (0.0_f64, 0.0_f64),
+                (1.0, 0.0),
+                (1.0, 1.0),
+                (0.0, 1.0),
+                (0.0, 0.0),
             ]),
             vec![],
         );
@@ -638,15 +661,21 @@ mod tests {
     fn an_offset_inherits_the_program_arc_tolerance() {
         let square = geo::Polygon::new(
             geo::LineString::from(vec![
-                (0.0_f64, 0.0_f64), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0), (0.0, 0.0),
+                (0.0_f64, 0.0_f64),
+                (2.0, 0.0),
+                (2.0, 2.0),
+                (0.0, 2.0),
+                (0.0, 0.0),
             ]),
             vec![],
         );
         let mut data = Data::from(vec![square]);
         data.sync_style_lengths();
-        RunCode { code: "thou = 0.001; arc_tolerance = 0.1 * thou;".into() }
-            .query(&mut data)
-            .unwrap();
+        RunCode {
+            code: "thou = 0.001; arc_tolerance = 0.1 * thou;".into(),
+        }
+        .query(&mut data)
+        .unwrap();
 
         Offset {
             get_group: "main".into(),

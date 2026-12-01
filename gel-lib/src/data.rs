@@ -172,8 +172,16 @@ fn get_points(polygons: &[Polygon]) -> Vec<Point> {
 /// them into one MultiPolygon), no separate union call needed
 /// unless the caller actually needs overlap-correct merged geometry
 /// (that's what the real `union` op below is for).
-pub fn resolve_indices(groups: &HashMap<String, Vec<Vec<usize>>>, label: &str, index: usize) -> Vec<usize> {
-    groups.get(label).and_then(|g| g.get(index)).cloned().unwrap_or_default()
+pub fn resolve_indices(
+    groups: &HashMap<String, Vec<Vec<usize>>>,
+    label: &str,
+    index: usize,
+) -> Vec<usize> {
+    groups
+        .get(label)
+        .and_then(|g| g.get(index))
+        .cloned()
+        .unwrap_or_default()
 }
 
 pub fn multipolygon_from_indices(shapes: &[Polygon], indices: &[usize]) -> MultiPolygon {
@@ -309,10 +317,33 @@ impl Data {
 }
 
 /// Precision-scale factor for geo_clipper's internal integer
-/// arithmetic (it converts f64 coords to i64 via this factor) -
-/// same value `kahm_cam` already uses in production for this same
-/// inch-scale sign/CAM geometry.
-pub const CLIPPER_FACTOR: f64 = 32768.0; // 2^15
+/// arithmetic (it converts f64 coords to i64 via this factor).
+///
+/// 10^4, so one integer unit is 0.0001" - the finest a HAAS can position
+/// to, and therefore the finest any of this geometry can mean anything at.
+///
+/// Three reasons for a power of ten over the 2^15 this used to be:
+///
+/// 1. A coordinate that is a multiple of 1/10000 prints as four decimals.
+///    One that is a multiple of 1/32768 is exactly representable in binary,
+///    so Rust's shortest-round-trip `Display` prints the whole exact value -
+///    `0.376739501953125`. Measured over 60k coordinates that is 16.0
+///    characters each against 5.9, and an emitted layout is almost entirely
+///    coordinates.
+/// 2. More speed headroom, not less. Clipper's `loRange` is 0x3FFFFFFF
+///    (2^30 - 1, clipper.hpp:78); the first coordinate past it sets
+///    `m_UseFullRange`, and every `SlopesEqual` in the scanbeam inner loop
+///    switches from a native 64-bit multiply to the software `Int128`
+///    class. The ceiling is `CLIPPER_FACTOR * max_coordinate < 2^30`, which
+///    is 107,374" here against 32,768" before.
+/// 3. 1/32768 is 0.0000305" - 3.3x finer than the machine can act on. That
+///    is precision no cut can express, paid for in ten characters a
+///    coordinate.
+///
+/// `kahm_cam` and `ivy` use this same value for this same inch-scale
+/// sign/CAM geometry; if it changes here it has to change there, or a
+/// toolpath gets computed against different coordinates than the cut file.
+pub const CLIPPER_FACTOR: f64 = 10000.0; // 10^4, one unit = 0.0001"
 
 /// Builds the `geo_clipper` join type for an `Offset`.
 ///
@@ -321,8 +352,8 @@ pub const CLIPPER_FACTOR: f64 = 32768.0; // 2^15
 /// scaled here: `geo-clipper` multiplies the geometry by `CLIPPER_FACTOR`
 /// and the offset distance by `CLIPPER_FACTOR`, but passes `JoinType`'s own
 /// payload through untouched (`execute_offset_operation`). Measured against
-/// integer-scaled input, an unscaled value comes out 32768x finer than the
-/// number in the program.
+/// integer-scaled input, an unscaled value comes out `CLIPPER_FACTOR`x
+/// finer than the number in the program.
 ///
 /// For a miter join, `value` is the miter limit - a dimensionless ratio, so
 /// no scaling applies. `square` ignores it.
@@ -333,7 +364,6 @@ pub fn join_type_from(name: &str, value: f64) -> geo_clipper::JoinType {
         _ => geo_clipper::JoinType::Round(value * CLIPPER_FACTOR),
     }
 }
-
 
 /// The geometry primitives, as plain functions.
 ///
@@ -371,7 +401,14 @@ pub fn offset_slot(
         geo_clipper::EndType::ClosedPolygon,
         CLIPPER_FACTOR,
     );
-    write_result_slot(&mut shapes, &mut depths, &mut groups, out_label, out_index, result.0)
+    write_result_slot(
+        &mut shapes,
+        &mut depths,
+        &mut groups,
+        out_label,
+        out_index,
+        result.0,
+    )
 }
 
 pub fn boolean_slot(
@@ -392,7 +429,14 @@ pub fn boolean_slot(
     let a = multipolygon_from_indices(&shapes, &resolve_indices(&groups, a_label, a_index));
     let b = multipolygon_from_indices(&shapes, &resolve_indices(&groups, b_label, b_index));
     let result = op(&a, &b, CLIPPER_FACTOR);
-    write_result_slot(&mut shapes, &mut depths, &mut groups, out_label, out_index, result.0)
+    write_result_slot(
+        &mut shapes,
+        &mut depths,
+        &mut groups,
+        out_label,
+        out_index,
+        result.0,
+    )
 }
 
 /// Collapses every slot of `label` into the single slot `(out_label,
@@ -436,7 +480,14 @@ pub fn copy_slot(
     let mut groups = groups.lock().unwrap();
     let indices = resolve_indices(&groups, in_label, in_index);
     let copies: Vec<Polygon> = indices.iter().map(|&i| shapes[i].clone()).collect();
-    write_result_slot(&mut shapes, &mut depths, &mut groups, out_label, out_index, copies)
+    write_result_slot(
+        &mut shapes,
+        &mut depths,
+        &mut groups,
+        out_label,
+        out_index,
+        copies,
+    )
 }
 
 impl From<Vec<Polygon>> for Data {
@@ -487,7 +538,23 @@ impl Data {
         for mut query in queries {
             eprintln!("QUERY: {} out of {}", i, n);
             i += 1;
+            let traced = crate::trace::enabled()
+                .then(|| (crate::trace::rss_kb(), std::time::Instant::now()));
             query.query(self)?;
+            if let Some((rss_before, started)) = traced {
+                let (shapes, names, entries) = crate::trace::store(self);
+                eprintln!(
+                    "TRACE query={}/{} ms={} rss_mb={}->{} shapes={} groups={} idx={}",
+                    i,
+                    n,
+                    started.elapsed().as_millis(),
+                    rss_before / 1024,
+                    crate::trace::rss_kb() / 1024,
+                    shapes,
+                    names,
+                    entries,
+                );
+            }
         }
 
         Ok(())
@@ -568,15 +635,12 @@ impl Data {
                             match (iter.next(), iter.next(), iter.next()) {
                                 (Some(JsValue::Integer(index)), _, _) => {
                                     let current = current_for_area.lock().unwrap();
-                                    let area = bare_index_targets(
-                                        &groups,
-                                        &current,
-                                        *index as usize,
-                                    )
-                                    .iter()
-                                    .filter_map(|&i| shapes.get(i))
-                                    .map(|s| s.unsigned_area())
-                                    .sum::<f64>();
+                                    let area =
+                                        bare_index_targets(&groups, &current, *index as usize)
+                                            .iter()
+                                            .filter_map(|&i| shapes.get(i))
+                                            .map(|s| s.unsigned_area())
+                                            .sum::<f64>();
                                     JsResult::Ok(JsValue::new(area))
                                 }
                                 (
@@ -593,16 +657,29 @@ impl Data {
                                     Some(JsValue::Integer(index)),
                                     None,
                                 ) => {
-                                    if let Some(group) = groups.get(&name.to_std_string_lossy()) {
-                                        let mut area = 0.0;
-                                        for index in &group[*index as usize] {
-                                            area += shapes[*index].unsigned_area();
-                                        }
+                                    // A slot that isn't there is the same
+                                    // question as a group that isn't there,
+                                    // and deserves the same answer: 0. The
+                                    // group lookup was already guarded; the
+                                    // slot index was not, and indexing an
+                                    // empty group aborts the process instead
+                                    // of returning anything. `area('bysize-'
+                                    // + n, 0)` on a cell with nothing inside
+                                    // it took down the whole job - on Lambda
+                                    // a crash with no output and nothing to
+                                    // explain it.
+                                    let area = groups
+                                        .get(&name.to_std_string_lossy())
+                                        .and_then(|group| group.get(*index as usize))
+                                        .map(|slot| {
+                                            slot.iter()
+                                                .filter_map(|&i| shapes.get(i))
+                                                .map(|s| s.unsigned_area())
+                                                .sum::<f64>()
+                                        })
+                                        .unwrap_or(0.0);
 
-                                        JsResult::Ok(JsValue::new(area))
-                                    } else {
-                                        JsResult::Ok(JsValue::new(0.0))
-                                    }
+                                    JsResult::Ok(JsValue::new(area))
                                 }
                                 _ => JsResult::Ok(JsValue::new(0.0)),
                             }
@@ -848,15 +925,12 @@ impl Data {
                             match (iter.next(), iter.next(), iter.next()) {
                                 (Some(JsValue::Integer(index)), _, _) => {
                                     let current = current_for_len.lock().unwrap();
-                                    let rings = bare_index_targets(
-                                        &groups,
-                                        &current,
-                                        *index as usize,
-                                    )
-                                    .iter()
-                                    .filter_map(|&i| shapes.get(i))
-                                    .map(|s| s.rings().count())
-                                    .sum::<usize>();
+                                    let rings =
+                                        bare_index_targets(&groups, &current, *index as usize)
+                                            .iter()
+                                            .filter_map(|&i| shapes.get(i))
+                                            .map(|s| s.rings().count())
+                                            .sum::<usize>();
                                     JsResult::Ok(JsValue::new(rings))
                                 }
                                 (
@@ -913,7 +987,8 @@ impl Data {
                                 // An unknown group is a program bug, not a count of
                                 // zero - returning 0 would make a guard silently pass.
                                 None => JsResult::Err(JsError::from_opaque(
-                                    js_string!(format!("shape_count: unknown group '{name}'")).into(),
+                                    js_string!(format!("shape_count: unknown group '{name}'"))
+                                        .into(),
                                 )),
                             }
                         },
@@ -930,7 +1005,8 @@ impl Data {
                     0,
                     NativeFunction::from_closure(
                         move |this: &JsValue, args: &[JsValue], context: &mut Context| {
-                            let polygons = get_polygons(&shapes, &groups, &current_for_center, args);
+                            let polygons =
+                                get_polygons(&shapes, &groups, &current_for_center, args);
                             let points = get_points(&polygons);
                             let total = points.iter().fold(Point::new(0.0, 0.0), |mut acc, &x| {
                                 acc += x;
@@ -957,7 +1033,8 @@ impl Data {
                     0,
                     NativeFunction::from_closure(
                         move |this: &JsValue, args: &[JsValue], context: &mut Context| {
-                            let polygons = get_polygons(&shapes, &groups, &current_for_circle, &args);
+                            let polygons =
+                                get_polygons(&shapes, &groups, &current_for_circle, &args);
                             let points = get_points(&polygons);
                             let total = points.iter().fold(Point::new(0.0, 0.0), |mut acc, &x| {
                                 acc += x;
@@ -1020,7 +1097,8 @@ impl Data {
 
                             let (first, second) = args.split_at(index);
 
-                            let first = get_polygons(&shapes, &groups, &current_for_distance, &first);
+                            let first =
+                                get_polygons(&shapes, &groups, &current_for_distance, &first);
                             let second =
                                 get_polygons(&shapes, &groups, &current_for_distance, &second);
 
@@ -1076,7 +1154,10 @@ impl Data {
                 _ => None,
             }
         }
-        fn take_optional_string(iter: &mut std::iter::Peekable<std::slice::Iter<JsValue>>, default: &str) -> String {
+        fn take_optional_string(
+            iter: &mut std::iter::Peekable<std::slice::Iter<JsValue>>,
+            default: &str,
+        ) -> String {
             match iter.peek() {
                 Some(JsValue::String(s)) => {
                     let s = s.to_std_string_lossy();
@@ -1086,13 +1167,17 @@ impl Data {
                 _ => default.to_string(),
             }
         }
-        fn take_optional_number(iter: &mut std::iter::Peekable<std::slice::Iter<JsValue>>, default: f64) -> f64 {
+        fn take_optional_number(
+            iter: &mut std::iter::Peekable<std::slice::Iter<JsValue>>,
+            default: f64,
+        ) -> f64 {
             match iter.peek() {
-                Some(JsValue::Integer(_)) | Some(JsValue::Rational(_)) => take_number(iter).unwrap_or(default),
+                Some(JsValue::Integer(_)) | Some(JsValue::Rational(_)) => {
+                    take_number(iter).unwrap_or(default)
+                }
                 _ => default,
             }
         }
-
 
         /// Parses `"rgb(r,g,b)"` or this crate's own `"rgba(r,g,b,a)"`
         /// string format (as returned by `fill_color`/`stroke_color`) back
@@ -1113,7 +1198,11 @@ impl Data {
             let r = parts.next()?.ok()?;
             let g = parts.next()?.ok()?;
             let b = parts.next()?.ok()?;
-            let a = if has_alpha { Some(parts.next()?.ok()?) } else { None };
+            let a = if has_alpha {
+                Some(parts.next()?.ok()?)
+            } else {
+                None
+            };
             Some((r, g, b, a))
         }
 
@@ -1222,7 +1311,9 @@ impl Data {
                                     .cloned()
                             };
                             let read = |index: usize, key: &JsValue| -> Option<serde_json::Value> {
-                                let JsValue::String(key) = key else { return None };
+                                let JsValue::String(key) = key else {
+                                    return None;
+                                };
                                 store
                                     .get(index)
                                     .and_then(|m| m.get(&key.to_std_string_lossy()))
@@ -1428,16 +1519,22 @@ impl Data {
                     op: fn(&MultiPolygon, &MultiPolygon, f64) -> MultiPolygon,
                 ) -> JsResult<JsValue> {
                     let mut iter = args.iter().peekable();
-                    let Some(a_label) = take_label(&mut iter) else { return JsResult::Ok(JsValue::new(0)) };
+                    let Some(a_label) = take_label(&mut iter) else {
+                        return JsResult::Ok(JsValue::new(0));
+                    };
                     let a_index = take_optional_index(&mut iter);
-                    let Some(b_label) = take_label(&mut iter) else { return JsResult::Ok(JsValue::new(0)) };
+                    let Some(b_label) = take_label(&mut iter) else {
+                        return JsResult::Ok(JsValue::new(0));
+                    };
                     let b_index = take_optional_index(&mut iter);
-                    let Some(out_label) = take_label(&mut iter) else { return JsResult::Ok(JsValue::new(0)) };
+                    let Some(out_label) = take_label(&mut iter) else {
+                        return JsResult::Ok(JsValue::new(0));
+                    };
                     let out_index = take_optional_index(&mut iter);
 
                     let count = boolean_slot(
-                        shapes, depths, groups,
-                        &a_label, a_index, &b_label, b_index, &out_label, out_index, op,
+                        shapes, depths, groups, &a_label, a_index, &b_label, b_index, &out_label,
+                        out_index, op,
                     );
                     JsResult::Ok(JsValue::new(count as i64))
                 }
@@ -1449,9 +1546,13 @@ impl Data {
                     let _ = context.register_global_callable(
                         "union".into(),
                         0,
-                        NativeFunction::from_closure(move |_this: &JsValue, args: &[JsValue], _context: &mut Context| {
-                            boolean_op(&shapes, &depths, &groups, args, |a, b, f| Clipper::union(a, b, f))
-                        }),
+                        NativeFunction::from_closure(
+                            move |_this: &JsValue, args: &[JsValue], _context: &mut Context| {
+                                boolean_op(&shapes, &depths, &groups, args, |a, b, f| {
+                                    Clipper::union(a, b, f)
+                                })
+                            },
+                        ),
                     );
                 }
 
@@ -1462,9 +1563,13 @@ impl Data {
                     let _ = context.register_global_callable(
                         "intersect".into(),
                         0,
-                        NativeFunction::from_closure(move |_this: &JsValue, args: &[JsValue], _context: &mut Context| {
-                            boolean_op(&shapes, &depths, &groups, args, |a, b, f| Clipper::intersection(a, b, f))
-                        }),
+                        NativeFunction::from_closure(
+                            move |_this: &JsValue, args: &[JsValue], _context: &mut Context| {
+                                boolean_op(&shapes, &depths, &groups, args, |a, b, f| {
+                                    Clipper::intersection(a, b, f)
+                                })
+                            },
+                        ),
                     );
                 }
 
@@ -1475,9 +1580,13 @@ impl Data {
                     let _ = context.register_global_callable(
                         "difference".into(),
                         0,
-                        NativeFunction::from_closure(move |_this: &JsValue, args: &[JsValue], _context: &mut Context| {
-                            boolean_op(&shapes, &depths, &groups, args, |a, b, f| Clipper::difference(a, b, f))
-                        }),
+                        NativeFunction::from_closure(
+                            move |_this: &JsValue, args: &[JsValue], _context: &mut Context| {
+                                boolean_op(&shapes, &depths, &groups, args, |a, b, f| {
+                                    Clipper::difference(a, b, f)
+                                })
+                            },
+                        ),
                     );
                 }
             }
@@ -1526,7 +1635,10 @@ impl Data {
             .map(|&i| {
                 let mut map = serde_json::Map::new();
                 map.insert("fill".into(), rgba_to_js_string(styles[i].fill_rgba).into());
-                map.insert("stroke".into(), rgba_to_js_string(styles[i].stroke_rgba).into());
+                map.insert(
+                    "stroke".into(),
+                    rgba_to_js_string(styles[i].stroke_rgba).into(),
+                );
                 map.insert("visible".into(), styles[i].visible.into());
                 map
             })
