@@ -165,6 +165,27 @@ pub struct Emit {
     /// Left out, coordinates are written in full, as they always were.
     #[serde(default)]
     pub decimals: Option<u32>,
+    /// Fit circular arcs back onto runs of tessellated points, to within
+    /// this many inches, and write them as SVG `A` commands.
+    ///
+    /// 0.0001 is the natural value at the default grid - the same tolerance
+    /// the importer flattened the curves with in the first place, so the
+    /// round trip is about 0.0002in on geometry cut to roughly 1/64in.
+    ///
+    /// This is the one thing `Emit` does that is not exact. Rounding
+    /// coordinates writes the number the geometry already had; this
+    /// replaces points with a curve that passes near them. It buys a much
+    /// smaller file and - the real reason - a toolpath whose radii are G2/G3
+    /// moves instead of thousands of G1s, which is the difference between a
+    /// machine running a corner at feed and stuttering through it.
+    ///
+    /// Pair it with a finer grid (`gel-cli run --grid 30000`) to compute on
+    /// better geometry than the output needs and hand the difference back as
+    /// arcs rather than as coordinates.
+    ///
+    /// Left out, every segment is written as `L`, as it always was.
+    #[serde(default)]
+    pub curves: Option<f64>,
 }
 
 /// Turns a stored colour into one SVG will accept, or `None` for no paint.
@@ -287,7 +308,14 @@ impl Query for Emit {
             return Err(format!("Emit: group '{get_group}' has no visible shapes"));
         }
 
-        let mut svg = polygons_to_svg_styled_rounded(&polygons, &styles, self.decimals);
+        let mut svg = polygons_to_svg_styled_with(
+            &polygons,
+            &styles,
+            SvgOptions {
+                decimals: self.decimals,
+                curves: self.curves,
+            },
+        );
 
         if self.annotations {
             let annotations = data.annotations.lock().unwrap();
@@ -407,6 +435,54 @@ mod tests {
             .into_owned()
     }
 
+    /// `curves` has to reach the writer, and has to be off unless asked.
+    /// The fitting itself is tested in `arc_fit` and `save_svg`.
+    #[test]
+    fn curves_reach_the_file_only_when_asked() {
+        use geo::LineString;
+        let circle = geo::Polygon::new(
+            LineString::from(
+                (0..180)
+                    .map(|i| {
+                        let t = std::f64::consts::TAU * i as f64 / 180.0;
+                        (t.cos(), t.sin())
+                    })
+                    .collect::<Vec<(f64, f64)>>(),
+            ),
+            Vec::new(),
+        );
+
+        let mut emitted = Vec::new();
+        for curves in [None, Some(0.0001)] {
+            let path = out_path(if curves.is_some() { "arcs" } else { "lines" });
+            let _ = std::fs::remove_file(&path);
+            let mut data = Data::from(vec![circle.clone()]);
+            data.query(vec![Instruction::Emit(Emit {
+                get_group: "main".into(),
+                get_index: None,
+                out: path.clone(),
+                styled: false,
+                annotations: false,
+                face: None,
+                decimals: Some(4),
+                curves,
+            })])
+            .expect("emit should succeed");
+            emitted.push(std::fs::read_to_string(&path).expect("file should exist"));
+            let _ = std::fs::remove_file(&path);
+        }
+
+        let (lines, arcs) = (&emitted[0], &emitted[1]);
+        assert!(!lines.contains(" A "), "unasked-for arcs: {lines}");
+        assert!(arcs.contains(" A "), "no arcs: {arcs}");
+        assert!(
+            arcs.len() * 4 < lines.len(),
+            "{} bytes against {}",
+            arcs.len(),
+            lines.len()
+        );
+    }
+
     #[test]
     fn writes_an_svg_for_the_group() {
         let path = out_path("basic");
@@ -421,6 +497,7 @@ mod tests {
             annotations: false,
             face: None,
             decimals: None,
+            curves: None,
         })])
         .expect("emit should succeed");
 
@@ -469,6 +546,7 @@ mod tests {
                 annotations: false,
                 face: Some("up".into()),
                 decimals: None,
+                curves: None,
             }),
             Instruction::Emit(Emit {
                 get_group: "main".into(),
@@ -478,6 +556,7 @@ mod tests {
                 annotations: true,
                 face: Some("up".into()),
                 decimals: None,
+                curves: None,
             }),
         ])
         .expect("program should run");
@@ -523,6 +602,7 @@ mod tests {
                 annotations: true,
                 face: None,
                 decimals: None,
+                curves: None,
             }),
         ])
         .expect("program should run");
@@ -566,6 +646,7 @@ mod tests {
                 annotations: true,
                 face: None,
                 decimals: None,
+                curves: None,
             }),
         ])
         .expect("program should run");
@@ -613,6 +694,7 @@ mod tests {
             annotations: false,
             face: None,
             decimals: None,
+            curves: None,
         })]);
         assert!(
             result.is_err(),

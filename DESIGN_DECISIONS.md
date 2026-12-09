@@ -341,3 +341,99 @@ and read it as work. That mistake is what produced the "~1-3 s" estimate
 `JsFunction` instead of re-registering the global `i` per slot, and apply
 the same parse-once fix to `sort.rs`, `groupby.rs` and the rest of the list
 above.
+
+## 6. Emitting curves, and the grid they are fitted from
+
+### gel has no curve to emit, so it has to recover one
+
+`import_svg` is handed a flattening tolerance and returns line segments. From
+there everything — Clipper, nesting, kerning, `AddShape` — is polygons. There
+is no Bézier anywhere in the shape store, so `Emit`'s `curves` option is not
+"write out the curve", it is "look at a run of points, decide it came from an
+arc, and write that arc". `gel-lib/src/arc_fit.rs`.
+
+**Arcs, not Béziers**, even though a cubic fit compresses letterforms better.
+Everything downstream of gel is CAM, and no post has a native cubic: it
+re-flattens the Bézier and we are back to line segments having paid for the
+fit. Arcs survive to G2/G3. And the geometry that dominates a sign — circles,
+rounded corners, filleted returns — *is* circular, so the fit recovers the
+original curve rather than approximating it.
+
+### Three things that were wrong before they were right
+
+**1. A yes/no fit finds almost nothing.** The first version asked "is this run
+an arc?" and stopped at the first no. A gently curved run of four points is
+within tolerance of a straight line, so it is *not* an arc — but forty points
+of the same curve are. Stopping at the short span meant every fillet wider
+than a few thousandths was rejected, then re-rejected one point later,
+forever: 6,460 arcs recovered from a job that now yields 23,615. `check`
+returns three answers, and `TooStraight` means keep looking.
+
+**2. A 180-degree arc is a trap.** SVG stores an arc by its endpoints and
+radius, so a consumer solves for the centre: `h = sqrt(r^2 - (chord/2)^2)`.
+As the turn approaches 180 degrees the chord approaches `2r`, `h` approaches
+zero, and `dh/dr = r/h` blows up. Fitting up to a half turn and emitting at
+four decimals put real semicircles **0.022in** out of place — 224x the
+tolerance they were fitted to — while every arc that turned less was inside
+it. `MAX_TURN` is 120 degrees, where `h` is `r/2` and rounding stays rounding.
+It costs one extra `A` on a full circle. It also pins `large-arc-flag` at 0,
+which removes a second class of mirrored-output bug outright.
+
+**3. Measuring the result needs exact arcs.** The first check flattened the
+emitted arcs at 64 steps a piece and reported 0.023in of error that was its
+own sampling. Compare a fitted path to its source by treating each `A` as a
+real circle — angle in range, radial distance; otherwise nearer endpoint — or
+the measurement is of the measurement.
+
+### The grid is a run-time setting now
+
+`CLIPPER_FACTOR` was a `const`. It is `clipper_factor()` over a `OnceLock`,
+with `DEFAULT_CLIPPER_FACTOR` still 10^4, set by `gel-cli run --grid N`.
+
+`OnceLock` rather than a plain static is the design, not an implementation
+detail. Geometry computed on two different grids in one run does not line up,
+and the failure is a hairline gap in a cut file rather than an error. Making
+the setting unrepeatable means that cannot happen. It also means **no test may
+call `set_clipper_factor`** — `cargo test` runs the crate's tests in one
+process, so one that did would silently change the grid for every geometry
+test. The validation worth testing (`check_clipper_factor`) is pure.
+
+The import tolerance derives from the grid (`1/N`) rather than being a second
+knob, because a tessellation finer than the grid is discarded by the first
+boolean and one coarser than it dominates everything downstream.
+`set_import_tolerance` exists for the case that really wants them apart.
+
+A **power of ten** keeps `decimals` lossless: a multiple of 1/10000 prints
+exactly as four decimals. 30000 does not — 1/30000 is 0.0000333... — so
+`decimals` becomes a real rounding there. It is an order of magnitude inside
+any fit tolerance, so the finer-grid-then-fit workflow is fine; it is just not
+the exact round trip a power of ten gives.
+
+### What it is worth, measured
+
+One real job, 2,763 shapes, `styled`, `decimals: 4`:
+
+| | segments | emitted | worst deviation |
+|---|---|---|---|
+| default grid, lines | 987,742 | 17.2 MB | — |
+| default grid, `curves: 0.0001` | 24,826 `L` + 23,615 `A` | 1.36 MB | 0.00021 in |
+| `--grid 30000`, lines | 1,689,950 | 32.9 MB | — |
+| `--grid 30000`, `curves: 0.0001` | 25,228 `L` + 23,596 `A` | 1.52 MB | 0.00011 in |
+
+12.6x smaller at the same grid, and *faster* to write than the line version —
+the fitting costs less than the text it saves. Three times the working
+precision costs 11% more file and halves the deviation. Both numbers are two
+orders of magnitude inside the ~1/64in (0.0156in) a sign is cut to.
+
+**`curves` is the only thing `Emit` does that is not exact**, which is why it
+is off unless asked for. Rounding coordinates writes the number the geometry
+already had (§ `decimals`); fitting replaces points with a curve that passes
+near them. The reason to want it is less the file size than the toolpath: a
+post turns `L` into G1 and `A` into G2/G3, so a radius runs as one move at
+feed instead of a thousand that make the machine stutter audibly.
+
+### Not here on purpose
+
+Collinear-run merging. A run within tolerance of a straight line is left as
+the `L`s it already was. Collapsing it to one `L` moves *corners*, not curves,
+which is a different change with a different failure mode.

@@ -93,6 +93,46 @@ A bare integer means a **slot of the group being iterated** inside
 job that classifies 13 signs into milled and printed parts, nests them onto
 stock, and emits three layouts.
 
+## Precision
+
+Two numbers control how accurate the geometry is, and they are independent.
+
+**The grid.** Every boolean and offset runs through Clipper, which works in
+integers: `1/10000` of an inch by default, and the importer flattens curves to
+that same tolerance. `gel-cli run --grid N` changes both for one run — one
+knob, because a tessellation finer than the grid is thrown away by the first
+boolean and one coarser than it is the error that dominates everything after.
+`--import-tolerance IN` separates them where a program really needs that. The
+ceiling is `2^30 / N` inches, past which Clipper leaves native 64-bit
+arithmetic; the banner at the top of a run prints it.
+
+**The output.** `Emit` takes `decimals` (round every coordinate; 4 is exact
+against the default grid) and `curves` (fit circular arcs back onto runs of
+tessellated points, to within that many inches, and write them as `A`).
+
+Together they are the point: compute on a finer grid than the output needs,
+then hand the extra fidelity back as arcs instead of as coordinates. On one
+real job (2,763 shapes):
+
+| | segments | emitted |
+|---|---|---|
+| default grid, lines | 987,742 | 17.2 MB |
+| default grid, `curves: 0.0001` | 24,826 `L` + 23,615 `A` | 1.36 MB |
+| `--grid 30000`, lines | 1,689,950 | 32.9 MB |
+| `--grid 30000`, `curves: 0.0001` | 25,228 `L` + 23,596 `A` | 1.52 MB |
+
+Three times the working precision for 11% more file, and the fitted output is
+*closer* to its own source: measured worst-case deviation 0.00011in against
+0.00021in at the default grid. Both are two orders of magnitude inside the
+~1/64in a sign is actually cut to.
+
+`curves` is the one thing `Emit` does that is not exact, which is why it is off
+unless asked for. Rounding coordinates writes the number the geometry already
+had; fitting replaces points with a curve that passes near them. The reason to
+want it is less the file size than the toolpath: a post turns `L` into G1 and
+`A` into G2/G3, so a radius becomes one move at feed instead of a thousand
+stuttering ones.
+
 ## Notes
 
 `GEL_PROFILE=1` reports per-instruction counts and time. `GEL_FONT_DIR` loads

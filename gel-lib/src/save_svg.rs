@@ -1,4 +1,18 @@
-use geo::{BoundingRect, MultiPolygon, Polygon, Scale, Translate};
+use geo::{BoundingRect, Coord, MultiPolygon, Polygon, Scale, Translate};
+
+use crate::arc_fit;
+
+/// What `Emit` asks of the writer. Both fields off is exactly the output
+/// gel has always produced.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SvgOptions {
+    /// Round every coordinate to this many decimal places. See
+    /// [`coordinate`].
+    pub decimals: Option<u32>,
+    /// Replace runs of tessellated points with `A` commands, to within this
+    /// many inches. See [`crate::arc_fit`].
+    pub curves: Option<f64>,
+}
 
 /// One coordinate, as it goes into a path.
 ///
@@ -40,28 +54,65 @@ fn coordinate(value: f64, decimals: Option<u32>) -> String {
     }
 }
 
-/// Convert a geo::Polygon<f64> into an SVG path string
-fn polygon_to_svg_path(polygon: &Polygon<f64>, decimals: Option<u32>) -> String {
-    let mut d = String::new();
-    let c = |v: f64| coordinate(v, decimals);
+/// One closed ring as path data, starting with `M` and ending with `Z`.
+///
+/// With `curves` set, runs of points that came off a tessellated arc are
+/// written as a single `A` instead of one `L` each. Nothing else about the
+/// path changes: the same ring, the same direction, the same start point.
+fn ring_to_svg_path(points: &[Coord<f64>], options: SvgOptions) -> String {
+    let Some(first) = points.first() else {
+        return String::new();
+    };
+    let c = |v: f64| coordinate(v, options.decimals);
+    let mut d = format!("M {} {}", c(first.x), c(first.y));
 
-    // Exterior ring
-    if let Some(first) = polygon.exterior().points().next() {
-        d += &format!("M {} {}", c(first.x()), c(first.y()));
-        for p in polygon.exterior().points().skip(1) {
-            d += &format!(" L {} {}", c(p.x()), c(p.y()));
+    let Some(tolerance) = options.curves else {
+        for p in &points[1..] {
+            d += &format!(" L {} {}", c(p.x), c(p.y));
         }
-        d += " Z"; // close path
+        d += " Z";
+        return d;
+    };
+
+    let mut i = 0;
+    while i + 1 < points.len() {
+        match arc_fit::fit(points, i, tolerance) {
+            Some(arc) => {
+                let end = points[arc.end];
+                // large-arc-flag is always 0: `arc_fit` caps a fit at
+                // `MAX_TURN`, well under a half turn.
+                d += &format!(
+                    " A {r} {r} 0 0 {sweep} {x} {y}",
+                    r = c(arc.radius),
+                    sweep = u8::from(arc.sweep),
+                    x = c(end.x),
+                    y = c(end.y),
+                );
+                i = arc.end;
+            }
+            None => {
+                i += 1;
+                d += &format!(" L {} {}", c(points[i].x), c(points[i].y));
+            }
+        }
     }
+
+    d += " Z";
+    d
+}
+
+/// Convert a geo::Polygon<f64> into an SVG path string
+fn polygon_to_svg_path(polygon: &Polygon<f64>, options: SvgOptions) -> String {
+    let mut d = ring_to_svg_path(&polygon.exterior().0, options);
 
     // Interior rings (holes)
     for interior in polygon.interiors() {
-        if let Some(first) = interior.points().next() {
-            d += &format!(" M {} {}", c(first.x()), c(first.y()));
-            for p in interior.points().skip(1) {
-                d += &format!(" L {} {}", c(p.x()), c(p.y()));
+        let ring = ring_to_svg_path(&interior.0, options);
+        if !ring.is_empty() {
+            if !d.is_empty() {
+                d.push(' ');
             }
-            d += " Z";
+            d += &ring;
         }
     }
 
@@ -85,7 +136,7 @@ pub fn polygons_to_svg(polygons: &[Polygon<f64>]) -> String {
     );
 
     for poly in polygons.0 {
-        let path_data = polygon_to_svg_path(&poly, None);
+        let path_data = polygon_to_svg_path(&poly, SvgOptions::default());
         svg += &format!(
             r#"<path d="{}" fill="none" stroke="black" stroke-width="0.0005in"/>"#,
             path_data
@@ -118,16 +169,15 @@ pub struct PathStyle {
 }
 
 pub fn polygons_to_svg_styled(polygons: &[Polygon<f64>], styles: &[PathStyle]) -> String {
-    polygons_to_svg_styled_rounded(polygons, styles, None)
+    polygons_to_svg_styled_with(polygons, styles, SvgOptions::default())
 }
 
-/// As `polygons_to_svg_styled`, with every coordinate rounded to `decimals`
-/// places. See [`coordinate`] for why that is lossless against the real
-/// geometry and what it is worth.
-pub fn polygons_to_svg_styled_rounded(
+/// As `polygons_to_svg_styled`, with coordinate rounding and arc fitting as
+/// `options` asks. See [`coordinate`] and [`crate::arc_fit`].
+pub fn polygons_to_svg_styled_with(
     polygons: &[Polygon<f64>],
     styles: &[PathStyle],
-    decimals: Option<u32>,
+    options: SvgOptions,
 ) -> String {
     assert_eq!(
         polygons.len(),
@@ -163,7 +213,7 @@ pub fn polygons_to_svg_styled_rounded(
     let mut path_data_by_style: std::collections::HashMap<PathStyle, String> =
         std::collections::HashMap::new();
     for (poly, style) in polygons.0.iter().zip(styles.iter()) {
-        let path_data = polygon_to_svg_path(poly, decimals);
+        let path_data = polygon_to_svg_path(poly, options);
         let entry = path_data_by_style.entry(style.clone()).or_insert_with(|| {
             order.push(style.clone());
             String::new()
@@ -195,4 +245,146 @@ pub fn polygons_to_svg_styled_rounded(
 
     svg += "</svg>";
     svg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use geo::LineString;
+
+    /// A tessellated circle, as the importer leaves one.
+    fn circle(radius: f64, segments: usize) -> Polygon<f64> {
+        // `0..segments`, not `0..=segments`: `Polygon::new` closes the ring
+        // itself, and `sin(TAU)` is -2.4e-16 rather than 0, so handing it a
+        // point that is only nearly the first one gets both.
+        let points: Vec<(f64, f64)> = (0..segments)
+            .map(|i| {
+                let t = std::f64::consts::TAU * i as f64 / segments as f64;
+                (radius * t.cos(), radius * t.sin())
+            })
+            .collect();
+        Polygon::new(LineString::from(points), Vec::new())
+    }
+
+    fn square() -> Polygon<f64> {
+        Polygon::new(
+            LineString::from(vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]),
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn without_curves_nothing_changes() {
+        let path = ring_to_svg_path(&circle(1.0, 60).exterior().0, SvgOptions::default());
+        assert!(!path.contains(" A "), "no arcs unless asked: {path}");
+        assert_eq!(path.matches(" L ").count(), 60);
+    }
+
+    #[test]
+    fn a_tessellated_circle_comes_back_as_arcs() {
+        let options = SvgOptions {
+            decimals: Some(4),
+            curves: Some(0.0001),
+        };
+        let path = ring_to_svg_path(&circle(1.0, 180).exterior().0, options);
+        let arcs = path.matches(" A ").count();
+        let lines = path.matches(" L ").count();
+        assert!((3..=6).contains(&arcs), "180 segments became {arcs} arcs: {path}");
+        assert!(
+            lines <= 4,
+            "{lines} segments were left as lines out of 180: {path}"
+        );
+        assert!(path.starts_with("M "), "{path}");
+        assert!(path.ends_with(" Z"), "{path}");
+        // large-arc-flag stays 0; `arc_fit` caps a fit at `MAX_TURN`.
+        for command in path.split(" A ").skip(1) {
+            let flag = command.split_whitespace().nth(3);
+            assert_eq!(flag, Some("0"), "large-arc flag set in '{command}'");
+        }
+    }
+
+    #[test]
+    fn a_square_has_no_arcs_to_find() {
+        let options = SvgOptions {
+            decimals: Some(4),
+            curves: Some(0.0001),
+        };
+        let with = ring_to_svg_path(&square().exterior().0, options);
+        let without = ring_to_svg_path(&square().exterior().0, SvgOptions { curves: None, ..options });
+        assert_eq!(with, without, "a square must survive arc fitting unchanged");
+    }
+
+    /// The reason arcs are worth emitting at all, stated as a test so a
+    /// regression in the fitter shows up as a number rather than as a
+    /// slightly bigger file nobody looks at.
+    #[test]
+    fn arcs_are_what_makes_the_file_small() {
+        let polygons = vec![circle(1.0, 360)];
+        let styles = vec![PathStyle::default()];
+        let lines = polygons_to_svg_styled_with(
+            &polygons,
+            &styles,
+            SvgOptions {
+                decimals: Some(4),
+                curves: None,
+            },
+        );
+        let arcs = polygons_to_svg_styled_with(
+            &polygons,
+            &styles,
+            SvgOptions {
+                decimals: Some(4),
+                curves: Some(0.0001),
+            },
+        );
+        assert!(
+            arcs.len() * 8 < lines.len(),
+            "{} bytes against {} - the fit is not paying for itself",
+            arcs.len(),
+            lines.len()
+        );
+    }
+
+    #[test]
+    fn holes_are_fitted_too_and_stay_separate_subpaths() {
+        let outer = circle(2.0, 120);
+        let inner: Vec<(f64, f64)> = (0..120)
+            .map(|i| {
+                let t = std::f64::consts::TAU * i as f64 / 120.0;
+                (t.cos(), t.sin())
+            })
+            .collect();
+        let polygon = Polygon::new(outer.exterior().clone(), vec![LineString::from(inner)]);
+        let path = polygon_to_svg_path(
+            &polygon,
+            SvgOptions {
+                decimals: Some(4),
+                curves: Some(0.0001),
+            },
+        );
+        assert_eq!(path.matches(" Z").count(), 2, "two rings: {path}");
+        assert_eq!(path.matches("M ").count(), 2, "two subpaths: {path}");
+        assert!(path.contains(" A "), "the hole should be fitted too: {path}");
+    }
+
+    #[test]
+    fn rounding_still_applies_to_an_arcs_radius_and_endpoint() {
+        let path = ring_to_svg_path(
+            &circle(1.0, 180).exterior().0,
+            SvgOptions {
+                decimals: Some(4),
+                curves: Some(0.0001),
+            },
+        );
+        for number in path.split_whitespace() {
+            let Ok(value) = number.parse::<f64>() else {
+                continue;
+            };
+            let places = number.split_once('.').map_or(0, |(_, rest)| rest.len());
+            assert!(
+                places <= 4,
+                "{value} was written with {places} decimals: {path}"
+            );
+        }
+    }
 }

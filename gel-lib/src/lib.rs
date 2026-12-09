@@ -10,6 +10,8 @@ pub use query::*;
 pub mod queries;
 pub use queries::*;
 
+pub mod arc_fit;
+
 pub mod save_svg;
 pub use save_svg::*;
 
