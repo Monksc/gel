@@ -316,8 +316,13 @@ impl Data {
     }
 }
 
-/// Precision-scale factor for geo_clipper's internal integer
+/// Default precision-scale factor for geo_clipper's internal integer
 /// arithmetic (it converts f64 coords to i64 via this factor).
+///
+/// This is the *default*. [`set_clipper_factor`] overrides it once, before
+/// anything is loaded, which is what `gel-cli run --grid` does: compute on a
+/// finer grid than the output needs, then hand the extra fidelity back as
+/// arcs via `Emit.curves` instead of as coordinates.
 ///
 /// 10^4, so one integer unit is 0.0001" - the finest a HAAS can position
 /// to, and therefore the finest any of this geometry can mean anything at.
@@ -341,9 +346,114 @@ impl Data {
 ///    coordinate.
 ///
 /// `kahm_cam` and `ivy` use this same value for this same inch-scale
-/// sign/CAM geometry; if it changes here it has to change there, or a
-/// toolpath gets computed against different coordinates than the cut file.
-pub const CLIPPER_FACTOR: f64 = 10000.0; // 10^4, one unit = 0.0001"
+/// sign/CAM geometry; if the *default* changes here it has to change there,
+/// or a toolpath gets computed against different coordinates than the cut
+/// file. Raising it for one run with `--grid` does not have that problem as
+/// long as the run emits its own cut file, which is the only way it is
+/// meant to be used.
+pub const DEFAULT_CLIPPER_FACTOR: f64 = 10_000.0; // 10^4, one unit = 0.0001"
+
+/// Smallest factor worth allowing: a 0.01in grid. Anything coarser is not a
+/// precision setting, it is a way to silently destroy geometry.
+const MIN_CLIPPER_FACTOR: f64 = 100.0;
+
+/// Clipper's `loRange`, past which every `SlopesEqual` in the scanbeam inner
+/// loop drops to software 128-bit arithmetic. See reason 2 above.
+const CLIPPER_LO_RANGE: f64 = (1u64 << 30) as f64;
+
+/// Smallest layout the grid has to be able to express, in inches. A factor
+/// that cannot reach a thousand inches is rejected rather than left to blow
+/// up in the middle of a run.
+const MIN_REACH_INCHES: f64 = 1_000.0;
+
+static CLIPPER_FACTOR: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+static IMPORT_TOLERANCE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+
+/// The grid this run computes on. `DEFAULT_CLIPPER_FACTOR` unless
+/// [`set_clipper_factor`] was called before any geometry was touched.
+pub fn clipper_factor() -> f64 {
+    *CLIPPER_FACTOR.get_or_init(|| DEFAULT_CLIPPER_FACTOR)
+}
+
+/// How far the importer's flattening of a curve may stand off the true
+/// curve, in inches.
+///
+/// Derived from the grid, because a tessellation finer than the grid is
+/// thrown away by the first boolean op and one coarser than the grid is the
+/// error that dominates everything downstream. One knob, not two - though
+/// [`set_import_tolerance`] can separate them where a program really wants
+/// to.
+pub fn import_tolerance() -> f64 {
+    *IMPORT_TOLERANCE.get_or_init(|| 1.0 / clipper_factor())
+}
+
+/// Largest coordinate, in inches, this grid can carry before Clipper leaves
+/// native 64-bit arithmetic.
+pub fn max_coordinate() -> f64 {
+    CLIPPER_LO_RANGE / clipper_factor()
+}
+
+/// Validates a grid factor without setting it. Pure, so the CLI can reject a
+/// bad `--grid` with a message before anything has been loaded.
+pub fn check_clipper_factor(factor: f64) -> Result<f64, String> {
+    if !factor.is_finite() || factor <= 0.0 {
+        return Err(format!("grid factor must be a positive number, got {factor}"));
+    }
+    if factor < MIN_CLIPPER_FACTOR {
+        return Err(format!(
+            "grid factor {factor} puts one unit at {}in; {MIN_CLIPPER_FACTOR} (0.01in) is as coarse as this goes",
+            1.0 / factor
+        ));
+    }
+    let reach = CLIPPER_LO_RANGE / factor;
+    if reach < MIN_REACH_INCHES {
+        return Err(format!(
+            "grid factor {factor} can only reach {reach:.0}in before Clipper drops to software \
+             128-bit arithmetic; keep it under {:.0}",
+            CLIPPER_LO_RANGE / MIN_REACH_INCHES
+        ));
+    }
+    Ok(factor)
+}
+
+/// Sets the grid for this run. Call once, before any geometry is loaded.
+///
+/// `OnceLock` rather than a plain static is the point, not an implementation
+/// detail: geometry computed on two different grids in one run does not line
+/// up, and the failure is a hairline gap in a cut file rather than an error.
+/// Making the setting unrepeatable means that cannot happen.
+///
+/// A power of ten keeps `Emit.decimals` lossless - a multiple of 1/10000
+/// prints exactly as four decimals. 30000 does not: 1/30000 is 0.0000333...,
+/// so printing it rounds. That rounding is still an order of magnitude
+/// inside any curve-fit tolerance, so the finer-grid-then-fit workflow is
+/// fine; it just is not the exact round trip a power of ten gives.
+pub fn set_clipper_factor(factor: f64) -> Result<(), String> {
+    let factor = check_clipper_factor(factor)?;
+    CLIPPER_FACTOR.set(factor).map_err(|_| {
+        format!(
+            "the grid is already set to {} and cannot be changed mid-run",
+            clipper_factor()
+        )
+    })
+}
+
+/// Overrides the import tolerance independently of the grid. Call once,
+/// before any SVG is loaded; see [`import_tolerance`] for why it normally
+/// should not be called at all.
+pub fn set_import_tolerance(tolerance: f64) -> Result<(), String> {
+    if !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err(format!(
+            "import tolerance must be a positive number of inches, got {tolerance}"
+        ));
+    }
+    IMPORT_TOLERANCE.set(tolerance).map_err(|_| {
+        format!(
+            "the import tolerance is already set to {} and cannot be changed mid-run",
+            import_tolerance()
+        )
+    })
+}
 
 /// Builds the `geo_clipper` join type for an `Offset`.
 ///
@@ -361,7 +471,7 @@ pub fn join_type_from(name: &str, value: f64) -> geo_clipper::JoinType {
     match name {
         "miter" => geo_clipper::JoinType::Miter(value),
         "square" => geo_clipper::JoinType::Square,
-        _ => geo_clipper::JoinType::Round(value * CLIPPER_FACTOR),
+        _ => geo_clipper::JoinType::Round(value * clipper_factor()),
     }
 }
 
@@ -399,7 +509,7 @@ pub fn offset_slot(
         distance,
         join_type_from(join_name, join_value),
         geo_clipper::EndType::ClosedPolygon,
-        CLIPPER_FACTOR,
+        clipper_factor(),
     );
     write_result_slot(
         &mut shapes,
@@ -428,7 +538,7 @@ pub fn boolean_slot(
     let mut groups = groups.lock().unwrap();
     let a = multipolygon_from_indices(&shapes, &resolve_indices(&groups, a_label, a_index));
     let b = multipolygon_from_indices(&shapes, &resolve_indices(&groups, b_label, b_index));
-    let result = op(&a, &b, CLIPPER_FACTOR);
+    let result = op(&a, &b, clipper_factor());
     write_result_slot(
         &mut shapes,
         &mut depths,
@@ -498,7 +608,7 @@ impl From<Vec<Polygon>> for Data {
 
 impl From<Box<std::path::Path>> for Data {
     fn from(value: Box<std::path::Path>) -> Self {
-        let lines = depth_tree::import_svg(&(*value), 0.0001).unwrap();
+        let lines = depth_tree::import_svg(&(*value), import_tolerance() as f32).unwrap();
 
         let polygons: Vec<Polygon> = lines
             .into_iter()
@@ -1618,7 +1728,7 @@ impl Data {
     /// `fill_color(i)`/`stroke_color(i)`/`is_visible(i)` are populated
     /// instead of defaulting to "no info".
     pub fn from_svg_path_with_style(path: &std::path::Path) -> Self {
-        let pairs = depth_tree::import_svg_with_style(path, 0.0001).unwrap();
+        let pairs = depth_tree::import_svg_with_style(path, import_tolerance() as f32).unwrap();
         let (lines, styles): (Vec<_>, Vec<depth_tree::ShapeStyle>) = pairs.into_iter().unzip();
 
         let polygons: Vec<Polygon> = lines
@@ -1645,5 +1755,55 @@ impl Data {
             .collect();
 
         data
+    }
+}
+
+#[cfg(test)]
+mod precision_tests {
+    use super::*;
+
+    // Nothing here calls `set_clipper_factor`. `OnceLock` is process-wide and
+    // `cargo test` runs this binary's tests in one process, so a test that
+    // set the grid would silently change it for every geometry test in the
+    // crate. That is exactly the accident the `OnceLock` exists to prevent in
+    // production, and the validation worth testing is pure anyway.
+
+    #[test]
+    fn the_default_grid_is_a_ten_thousandth() {
+        assert_eq!(clipper_factor(), DEFAULT_CLIPPER_FACTOR);
+        assert_eq!(import_tolerance(), 0.0001);
+    }
+
+    #[test]
+    fn the_reach_is_clippers_lo_range_over_the_grid() {
+        assert_eq!(max_coordinate(), 107_374.1824);
+    }
+
+    #[test]
+    fn a_finer_grid_is_allowed() {
+        assert_eq!(check_clipper_factor(30_000.0), Ok(30_000.0));
+        assert_eq!(check_clipper_factor(100_000.0), Ok(100_000.0));
+    }
+
+    #[test]
+    fn nonsense_grids_are_refused() {
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(check_clipper_factor(bad).is_err(), "{bad} was accepted");
+        }
+    }
+
+    #[test]
+    fn a_grid_coarser_than_a_hundredth_is_refused() {
+        assert!(check_clipper_factor(99.0).is_err());
+        assert!(check_clipper_factor(100.0).is_ok());
+    }
+
+    /// The real ceiling: past this the grid cannot express a layout a
+    /// thousand inches across, and Clipper's inner loop drops to software
+    /// 128-bit arithmetic rather than erroring.
+    #[test]
+    fn a_grid_that_cannot_reach_a_thousand_inches_is_refused() {
+        assert!(check_clipper_factor(2_000_000.0).is_err());
+        assert!(check_clipper_factor(1_000_000.0).is_ok());
     }
 }

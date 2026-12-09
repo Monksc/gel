@@ -13,7 +13,7 @@ use std::process::ExitCode;
 fn usage() -> String {
     "Usage:\n  \
     gel-cli filter-svg <in.svg> <out.svg> [attr=value ...]\n  \
-    gel-cli run [--debug] <program.json> <in.svg>\n\n\
+    gel-cli run [--debug] [--grid N] [--import-tolerance IN] <program.json> <in.svg>\n\n\
     filter-svg strips any element (and its subtree) matching one of the given\n\
     attr=value rules, or LibreOffice's class=\"BoundingBox\" helper\n\
     rectangles by default if no rules are given.\n\n\
@@ -21,6 +21,13 @@ fn usage() -> String {
     produced. --debug makes a failed Assert stop the run; without it, asserts\n\
     are collected and printed as warnings, which is how it behaves in\n\
     production.\n\n\
+    --grid sets the integer grid every boolean and offset computes on: N\n\
+    units to the inch, 10000 (0.0001in) by default, and the importer\n\
+    flattens curves to 1/N unless --import-tolerance says otherwise. Raise\n\
+    it to carry more fidelity through the run than the output needs, then\n\
+    give Emit a \"curves\" tolerance so the extra points come back out as\n\
+    arcs rather than as coordinates. The ceiling is how far the grid can\n\
+    reach before Clipper leaves native 64-bit arithmetic: 2^30/N inches.\n\n\
     Job metadata is not supplied here. Prepend it as a RunCode, the way the\n\
     quote generator will:\n      \
     jq -s 'add' vars.json library.json layout.json > composed.json"
@@ -39,14 +46,101 @@ fn main() -> ExitCode {
     }
 }
 
+/// What `run` was asked for, once the options are separated from the paths.
+#[derive(Debug, Default, PartialEq)]
+struct RunArgs {
+    debug: bool,
+    grid: Option<f64>,
+    import_tolerance: Option<f64>,
+    positional: Vec<String>,
+}
+
+/// Splits `run`'s arguments.
+///
+/// Options that take a value accept both `--grid 30000` and `--grid=30000`,
+/// which matters more than it looks: the old filter here was
+/// `!a.starts_with("--")`, so with the space form the *value* would have
+/// been read as the program path and the run would have failed on a file
+/// called `30000`. An unknown `--option` is an error rather than a silently
+/// ignored argument, for the same reason.
+fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
+    let mut parsed = RunArgs::default();
+    let mut index = 0;
+    while index < args.len() {
+        let argument = &args[index];
+        if !argument.starts_with("--") {
+            parsed.positional.push(argument.clone());
+            index += 1;
+            continue;
+        }
+        let (flag, inline) = match argument.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_string())),
+            None => (argument.as_str(), None),
+        };
+        match flag {
+            "--debug" => {
+                if inline.is_some() {
+                    return Err("--debug takes no value".into());
+                }
+                parsed.debug = true;
+            }
+            "--grid" | "--import-tolerance" => {
+                let value = match inline {
+                    Some(value) => value,
+                    None => {
+                        index += 1;
+                        args.get(index)
+                            .cloned()
+                            .ok_or_else(|| format!("{flag} needs a value"))?
+                    }
+                };
+                let number: f64 = value
+                    .parse()
+                    .map_err(|_| format!("{flag}: '{value}' is not a number"))?;
+                if flag == "--grid" {
+                    gel::check_clipper_factor(number)?;
+                    parsed.grid = Some(number);
+                } else {
+                    parsed.import_tolerance = Some(number);
+                }
+            }
+            other => return Err(format!("unknown option {other}")),
+        }
+        index += 1;
+    }
+    Ok(parsed)
+}
+
 fn run(args: &[String]) -> ExitCode {
-    let debug = args.iter().any(|a| a == "--debug");
-    let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
-    let (Some(program_path), Some(svg_path)) = (positional.first(), positional.get(1)) else {
+    let parsed = match parse_run_args(args) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("{e}\n\n{}", usage());
+            return ExitCode::FAILURE;
+        }
+    };
+    let debug = parsed.debug;
+    let (Some(program_path), Some(svg_path)) =
+        (parsed.positional.first(), parsed.positional.get(1))
+    else {
         eprintln!("{}", usage());
         return ExitCode::FAILURE;
     };
-    let (program_path, svg_path) = (*program_path, *svg_path);
+
+    // Before the SVG is read, because the importer's tolerance is derived
+    // from the grid and `OnceLock` means first read wins.
+    if let Some(grid) = parsed.grid {
+        if let Err(e) = gel::set_clipper_factor(grid) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Some(tolerance) = parsed.import_tolerance {
+        if let Err(e) = gel::set_import_tolerance(tolerance) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    }
 
     let program_json = match std::fs::read_to_string(program_path) {
         Ok(text) => text,
@@ -68,9 +162,12 @@ fn run(args: &[String]) -> ExitCode {
     data.debug = debug;
 
     println!(
-        "running {} instruction(s) over {svg_path}{}",
+        "running {} instruction(s) over {svg_path}{} on a 1/{} grid ({}in, reaching {:.0}in)",
         program.len(),
-        if debug { " [debug]" } else { "" }
+        if debug { " [debug]" } else { "" },
+        gel::clipper_factor(),
+        gel::import_tolerance(),
+        gel::max_coordinate(),
     );
     let outcome = data.query(program);
 
@@ -161,4 +258,64 @@ fn filter_svg(args: &[String]) -> ExitCode {
 
     println!("wrote {out_path} ({} elements stripped)", result.elements_stripped);
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn paths_come_through_as_positionals() {
+        let parsed = parse_run_args(&args(&["program.json", "in.svg"])).unwrap();
+        assert_eq!(parsed.positional, vec!["program.json", "in.svg"]);
+        assert!(!parsed.debug);
+        assert_eq!(parsed.grid, None);
+    }
+
+    /// The case the old `!a.starts_with("--")` filter got wrong: with a
+    /// space-separated value, `30000` was read as the program path.
+    #[test]
+    fn a_spaced_option_value_is_not_mistaken_for_a_path() {
+        let parsed =
+            parse_run_args(&args(&["--grid", "30000", "program.json", "in.svg"])).unwrap();
+        assert_eq!(parsed.grid, Some(30_000.0));
+        assert_eq!(parsed.positional, vec!["program.json", "in.svg"]);
+    }
+
+    #[test]
+    fn an_inline_option_value_works_too() {
+        let parsed = parse_run_args(&args(&["--grid=30000", "p.json", "a.svg"])).unwrap();
+        assert_eq!(parsed.grid, Some(30_000.0));
+        assert_eq!(parsed.positional, vec!["p.json", "a.svg"]);
+    }
+
+    #[test]
+    fn debug_still_works_alongside_the_new_options() {
+        let parsed = parse_run_args(&args(&[
+            "--debug",
+            "--import-tolerance",
+            "0.00005",
+            "p.json",
+            "a.svg",
+        ]))
+        .unwrap();
+        assert!(parsed.debug);
+        assert_eq!(parsed.import_tolerance, Some(0.00005));
+    }
+
+    #[test]
+    fn a_bad_grid_is_refused_before_anything_is_loaded() {
+        assert!(parse_run_args(&args(&["--grid", "0", "p.json", "a.svg"])).is_err());
+        assert!(parse_run_args(&args(&["--grid", "ten", "p.json", "a.svg"])).is_err());
+        assert!(parse_run_args(&args(&["--grid"])).is_err());
+    }
+
+    #[test]
+    fn an_unknown_option_is_an_error_rather_than_a_path() {
+        assert!(parse_run_args(&args(&["--grd=30000", "p.json", "a.svg"])).is_err());
+    }
 }
