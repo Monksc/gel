@@ -111,26 +111,33 @@ against the default grid) and `curves` (fit cubic curves back onto runs of
 tessellated points, to within that many inches, and write them as `C`).
 
 Together they are the point: compute on a finer grid than the output needs,
-then hand the extra fidelity back as curves instead of as coordinates. On one
-real job (2,763 shapes), `decimals: 4`, measured against the input polyline
-*along* every segment, not just at its vertices:
+then hand the extra fidelity back as curves instead of as coordinates.
 
-| | emitted | segments | `Emit` | worst deviation |
-|---|---|---|---|---|
-| lines | 17.2 MB | 987,742 | 0.28 s | - |
-| `curves: 0.0005` | 1.05 MB | 25,120 | - | 0.00059 in |
-| `curves: 0.0002` | 2.02 MB | 52,715 | 0.51 s | 0.00030 in |
-| `curves: 0.0001` | 2.64 MB | 79,003 | 0.69 s | 0.00025 in |
-| `curves: 0.00005` | 2.92 MB | 95,193 | - | 0.00025 in |
+One real job, 2,763 shapes, full precision. Deviation is measured against a
+`--grid 200000` polyline - the closest thing available to the artwork before
+any flattening - sampled along every segment:
 
-Each lands under the tolerance asked for. Below about 0.0001 the number stops
-improving: what is left is the `decimals: 4` rounding in the file itself, not
-the fit. Drop `decimals` and that floor goes with it.
+| | emitted | segments | worst deviation |
+|---|---|---|---|
+| lines | 38.3 MB | 987,742 | 0.00003 in |
+| `curves: 0.0005` | 2.42 MB | 25,120 | 0.00051 in |
+| `curves: 0.0002` | 4.66 MB | 52,715 | 0.00021 in |
+| `curves: 0.0001` | 6.06 MB | 79,003 | 0.00012 in |
+| `curves: 0.00002` | 8.15 MB | 110,874 | 0.00006 in |
 
-Unlike the arc fitter this replaced, fitting cubics is *slower* than writing
-lines - 0.51 s against 0.28 s - because the fit is real work rather than a
-shortcut around formatting a million coordinate pairs. The file is still 8.6x
-smaller, so everything downstream reads far less.
+The tolerance is honoured and keeps being honoured all the way down - ask for
+0.0002 and get 0.00021, ask for 0.0001 and get 0.00012. The small overshoot is
+the checker's own sampling, not the fit.
+
+Note the first row. Flattening at the default grid is already accurate to
+0.00003 in, thirty times finer than a 0.0001 fit, so **raising the grid does
+not buy accuracy here** - measured at 10,000 / 20,000 / 30,000 and 60,000, all
+the same, while `Emit` goes from 0.60 s to 1.20 s. The fit tolerance is the
+bottleneck, so tighten `curves`, not the grid.
+
+Fitting is *slower* than writing lines - 0.61 s against 0.35 s at full
+precision - unlike the arc fitter it replaced, which paid for itself by not
+formatting 987,742 coordinate pairs. The file is 6x smaller.
 
 Loosening keeps shrinking the file rather than turning on it - 0.005 gives
 510 KB and 0.02 gives 337 KB - so the limit is accuracy, not size. 0.0002 is

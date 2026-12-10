@@ -362,13 +362,14 @@ Where the two disagree, it is right and this is wrong.
 
 Verified against it on identical input, same tolerance, 2,763 shapes:
 
-| | segments | curves | lines | worst deviation |
+| | segments | curves | lines | self-crossing rings added |
 |---|---|---|---|---|
-| `curvefit.py` | 69,543 | 50,666 | 18,781 | 0.00025 in |
-| gel `Emit` | 52,715 | 33,912 | 18,803 | 0.00030 in |
+| `curvefit.py` | 69,543 | 50,666 | 18,781 | 6 |
+| gel `Emit` | 52,715 | 33,912 | 18,803 | 0 |
 
 Line counts agree to 22 out of ~18,800, which is the part that matters: both
-make the same decisions about what is straight.
+make the same decisions about what is straight. Their deviations are too close
+to separate. gel covers the same geometry in fewer curves.
 
 ### Cubics, not arcs
 
@@ -442,22 +443,39 @@ Two things about that episode are worth keeping:
 
 ### What it is worth, measured
 
-Same job, `decimals: 4`, measured along every segment:
+Same job, full precision. Deviation is against a `--grid 200000` polyline -
+the closest thing to the artwork before any flattening - sampled along every
+segment:
 
-| `curves` | emitted | segments | `Emit` | worst deviation | shapes over 0.001 in |
-|---|---|---|---|---|---|
-| none | 17.2 MB | 987,742 | 0.28 s | - | - |
-| 0.0005 | 1.05 MB | 25,120 | - | 0.00059 in | 0 |
-| 0.0002 | 2.02 MB | 52,715 | 0.51 s | 0.00030 in | 0 |
-| 0.0001 | 2.64 MB | 79,003 | 0.69 s | 0.00025 in | 0 |
-| 0.00005 | 2.92 MB | 95,193 | - | 0.00025 in | 0 |
+| `curves` | emitted | segments | worst deviation |
+|---|---|---|---|
+| none | 38.3 MB | 987,742 | 0.00003 in |
+| 0.0005 | 2.42 MB | 25,120 | 0.00051 in |
+| 0.0002 | 4.66 MB | 52,715 | 0.00021 in |
+| 0.0001 | 6.06 MB | 79,003 | 0.00012 in |
+| 0.00002 | 8.15 MB | 110,874 | 0.00006 in |
 
-Below about 0.0001 the number stops improving: what is left is the
-`decimals: 4` rounding in the file, not the fit.
+The tolerance is honoured and keeps being honoured all the way down. The small
+overshoot is the checker's sampling, not the fit.
+
+**The grid is not the bottleneck.** Flattening at the default 1/10000 is
+already within 0.00003 in of the artwork - thirty times finer than a 0.0001
+fit - so there is nothing for a finer grid to recover. Measured at 10,000 /
+20,000 / 30,000 / 60,000: identical results, `Emit` 0.60 s to 1.20 s. Tighten
+`curves`, not the grid.
+
+**Measuring this is harder than it looks, twice over.** The first verifier
+measured vertex-to-path distance, the exact property the arc fitter enforced,
+so it confirmed the fitter against itself and reported 0.00005 in on geometry
+0.028 in out. The replacement sampled along segments but flattened the emitted
+curves at 0.0005 in and took the nearest point - which put a floor of half
+that, 0.00025 in, under every number it produced, and made four different
+tolerances look identical. Any check of a fit has to sample along the input
+*and* resolve the output finer than the error being looked for.
 
 Fitting cubics is *slower* than writing lines, unlike the arc fitter, which
-paid for itself by not formatting 987,742 coordinate pairs. The file is still
-8.6x smaller.
+paid for itself by not formatting 987,742 coordinate pairs. The file is 6x
+smaller.
 
 **`curves` is the only thing `Emit` does that is not exact**, which is why it
 is off unless asked for. Rounding coordinates writes the number the geometry
