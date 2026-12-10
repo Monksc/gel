@@ -1,6 +1,6 @@
 use geo::{BoundingRect, Coord, MultiPolygon, Polygon, Scale, Translate};
 
-use crate::arc_fit;
+use crate::curve_fit::{self, Options, Segment};
 
 /// What `Emit` asks of the writer. Both fields off is exactly the output
 /// gel has always produced.
@@ -9,8 +9,9 @@ pub struct SvgOptions {
     /// Round every coordinate to this many decimal places. See
     /// [`coordinate`].
     pub decimals: Option<u32>,
-    /// Replace runs of tessellated points with `A` commands, to within this
-    /// many inches. See [`crate::arc_fit`].
+    /// Replace runs of tessellated points with cubic curves, accurate to
+    /// within this many inches. Left out, nothing changes and every segment
+    /// is written as `L`. See [`crate::curve_fit`].
     pub curves: Option<f64>,
 }
 
@@ -56,47 +57,47 @@ fn coordinate(value: f64, decimals: Option<u32>) -> String {
 
 /// One closed ring as path data, starting with `M` and ending with `Z`.
 ///
-/// With `curves` set, runs of points that came off a tessellated arc are
-/// written as a single `A` instead of one `L` each. Nothing else about the
-/// path changes: the same ring, the same direction, the same start point.
+/// With `curves` set, the ring is refitted with cubics to within that many
+/// inches (see [`crate::curve_fit`]). Without it, every segment is written
+/// as `L`, exactly as gel has always written them.
 fn ring_to_svg_path(points: &[Coord<f64>], options: SvgOptions) -> String {
     let Some(first) = points.first() else {
         return String::new();
     };
     let c = |v: f64| coordinate(v, options.decimals);
-    let mut d = format!("M {} {}", c(first.x), c(first.y));
 
-    let Some(tolerance) = options.curves else {
-        for p in &points[1..] {
-            d += &format!(" L {} {}", c(p.x), c(p.y));
-        }
-        d += " Z";
-        return d;
-    };
-
-    let mut i = 0;
-    while i + 1 < points.len() {
-        match arc_fit::fit(points, i, tolerance) {
-            Some(arc) => {
-                let end = points[arc.end];
-                // large-arc-flag is always 0: `arc_fit` caps a fit at
-                // `MAX_TURN`, well under a half turn.
-                d += &format!(
-                    " A {r} {r} 0 0 {sweep} {x} {y}",
-                    r = c(arc.radius),
-                    sweep = u8::from(arc.sweep),
-                    x = c(end.x),
-                    y = c(end.y),
-                );
-                i = arc.end;
+    if let Some(tolerance) = options.curves {
+        if let Some((start, segments)) =
+            curve_fit::fit_ring(points, &Options::new(tolerance))
+        {
+            let mut d = format!("M {} {}", c(start.x), c(start.y));
+            for segment in segments {
+                match segment {
+                    Segment::Line(p) => d += &format!(" L {} {}", c(p.x), c(p.y)),
+                    Segment::Cubic(a, b, p) => {
+                        d += &format!(
+                            " C {} {} {} {} {} {}",
+                            c(a.x),
+                            c(a.y),
+                            c(b.x),
+                            c(b.y),
+                            c(p.x),
+                            c(p.y)
+                        )
+                    }
+                }
             }
-            None => {
-                i += 1;
-                d += &format!(" L {} {}", c(points[i].x), c(points[i].y));
-            }
+            d += " Z";
+            return d;
         }
+        // Too short to be worth fitting, or nothing came back. Lines, as
+        // before - never an error, never a dropped ring.
     }
 
+    let mut d = format!("M {} {}", c(first.x), c(first.y));
+    for p in &points[1..] {
+        d += &format!(" L {} {}", c(p.x), c(p.y));
+    }
     d += " Z";
     d
 }
@@ -252,7 +253,17 @@ mod tests {
     use super::*;
     use geo::LineString;
 
-    /// A tessellated circle, as the importer leaves one.
+    /// A circle flattened the way a real tessellator working to `tolerance`
+    /// leaves one. Picking a segment count by hand gives points further
+    /// apart than the tolerance allows, which `arc_fit` now (rightly)
+    /// refuses - see `arc_fit`'s `tessellated`.
+    fn circle_at(radius: f64, tolerance: f64) -> Polygon<f64> {
+        let stand_off = tolerance / 2.0 * 0.5;
+        let step = 2.0 * (1.0 - stand_off / radius).acos();
+        circle(radius, (std::f64::consts::TAU / step).ceil() as usize)
+    }
+
+    /// A tessellated circle at an explicit segment count.
     fn circle(radius: f64, segments: usize) -> Polygon<f64> {
         // `0..segments`, not `0..=segments`: `Polygon::new` closes the ring
         // itself, and `sin(TAU)` is -2.4e-16 rather than 0, so handing it a
@@ -281,30 +292,24 @@ mod tests {
     }
 
     #[test]
-    fn a_tessellated_circle_comes_back_as_arcs() {
+    fn a_tessellated_circle_comes_back_as_curves() {
         let options = SvgOptions {
             decimals: Some(4),
             curves: Some(0.0001),
         };
-        let path = ring_to_svg_path(&circle(1.0, 180).exterior().0, options);
-        let arcs = path.matches(" A ").count();
+        let path = ring_to_svg_path(&circle_at(1.0, 0.0001).exterior().0, options);
+        let total = circle_at(1.0, 0.0001).exterior().0.len() - 1;
+        let arcs = path.matches(" C ").count();
         let lines = path.matches(" L ").count();
-        assert!((3..=6).contains(&arcs), "180 segments became {arcs} arcs: {path}");
-        assert!(
-            lines <= 4,
-            "{lines} segments were left as lines out of 180: {path}"
-        );
+        assert!((4..=32).contains(&arcs), "{total} segments became {arcs} curve(s)");
+        assert!(lines <= 4, "{lines} lines left out of {total}");
         assert!(path.starts_with("M "), "{path}");
         assert!(path.ends_with(" Z"), "{path}");
-        // large-arc-flag stays 0; `arc_fit` caps a fit at `MAX_TURN`.
-        for command in path.split(" A ").skip(1) {
-            let flag = command.split_whitespace().nth(3);
-            assert_eq!(flag, Some("0"), "large-arc flag set in '{command}'");
-        }
+
     }
 
     #[test]
-    fn a_square_has_no_arcs_to_find() {
+    fn a_square_has_no_curves_to_find() {
         let options = SvgOptions {
             decimals: Some(4),
             curves: Some(0.0001),
@@ -318,8 +323,8 @@ mod tests {
     /// regression in the fitter shows up as a number rather than as a
     /// slightly bigger file nobody looks at.
     #[test]
-    fn arcs_are_what_makes_the_file_small() {
-        let polygons = vec![circle(1.0, 360)];
+    fn curves_are_what_makes_the_file_small() {
+        let polygons = vec![circle_at(1.0, 0.0001)];
         let styles = vec![PathStyle::default()];
         let lines = polygons_to_svg_styled_with(
             &polygons,
@@ -338,7 +343,7 @@ mod tests {
             },
         );
         assert!(
-            arcs.len() * 8 < lines.len(),
+            arcs.len() * 6 < lines.len(),
             "{} bytes against {} - the fit is not paying for itself",
             arcs.len(),
             lines.len()
@@ -347,14 +352,11 @@ mod tests {
 
     #[test]
     fn holes_are_fitted_too_and_stay_separate_subpaths() {
-        let outer = circle(2.0, 120);
-        let inner: Vec<(f64, f64)> = (0..120)
-            .map(|i| {
-                let t = std::f64::consts::TAU * i as f64 / 120.0;
-                (t.cos(), t.sin())
-            })
-            .collect();
-        let polygon = Polygon::new(outer.exterior().clone(), vec![LineString::from(inner)]);
+        let outer = circle_at(2.0, 0.0001);
+        let polygon = Polygon::new(
+            outer.exterior().clone(),
+            vec![circle_at(1.0, 0.0001).exterior().clone()],
+        );
         let path = polygon_to_svg_path(
             &polygon,
             SvgOptions {
@@ -364,13 +366,13 @@ mod tests {
         );
         assert_eq!(path.matches(" Z").count(), 2, "two rings: {path}");
         assert_eq!(path.matches("M ").count(), 2, "two subpaths: {path}");
-        assert!(path.contains(" A "), "the hole should be fitted too: {path}");
+        assert!(path.contains(" C "), "the hole should be fitted too");
     }
 
     #[test]
-    fn rounding_still_applies_to_an_arcs_radius_and_endpoint() {
+    fn rounding_still_applies_to_a_curves_control_points() {
         let path = ring_to_svg_path(
-            &circle(1.0, 180).exterior().0,
+            &circle_at(1.0, 0.0001).exterior().0,
             SvgOptions {
                 decimals: Some(4),
                 curves: Some(0.0001),

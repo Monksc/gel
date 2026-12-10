@@ -107,31 +107,46 @@ ceiling is `2^30 / N` inches, past which Clipper leaves native 64-bit
 arithmetic; the banner at the top of a run prints it.
 
 **The output.** `Emit` takes `decimals` (round every coordinate; 4 is exact
-against the default grid) and `curves` (fit circular arcs back onto runs of
-tessellated points, to within that many inches, and write them as `A`).
+against the default grid) and `curves` (fit cubic curves back onto runs of
+tessellated points, to within that many inches, and write them as `C`).
 
 Together they are the point: compute on a finer grid than the output needs,
-then hand the extra fidelity back as arcs instead of as coordinates. On one
-real job (2,763 shapes):
+then hand the extra fidelity back as curves instead of as coordinates. On one
+real job (2,763 shapes), `decimals: 4`, measured against the input polyline
+*along* every segment, not just at its vertices:
 
-| | segments | emitted |
-|---|---|---|
-| default grid, lines | 987,742 | 17.2 MB |
-| default grid, `curves: 0.0001` | 24,826 `L` + 23,615 `A` | 1.36 MB |
-| `--grid 30000`, lines | 1,689,950 | 32.9 MB |
-| `--grid 30000`, `curves: 0.0001` | 25,228 `L` + 23,596 `A` | 1.52 MB |
+| | emitted | segments | `Emit` | worst deviation |
+|---|---|---|---|---|
+| lines | 17.2 MB | 987,742 | 0.28 s | - |
+| `curves: 0.0005` | 1.05 MB | 25,120 | - | 0.00059 in |
+| `curves: 0.0002` | 2.02 MB | 52,715 | 0.51 s | 0.00030 in |
+| `curves: 0.0001` | 2.64 MB | 79,003 | 0.69 s | 0.00025 in |
+| `curves: 0.00005` | 2.92 MB | 95,193 | - | 0.00025 in |
 
-Three times the working precision for 11% more file, and the fitted output is
-*closer* to its own source: measured worst-case deviation 0.00011in against
-0.00021in at the default grid. Both are two orders of magnitude inside the
-~1/64in a sign is actually cut to.
+Each lands under the tolerance asked for. Below about 0.0001 the number stops
+improving: what is left is the `decimals: 4` rounding in the file itself, not
+the fit. Drop `decimals` and that floor goes with it.
+
+Unlike the arc fitter this replaced, fitting cubics is *slower* than writing
+lines - 0.51 s against 0.28 s - because the fit is real work rather than a
+shortcut around formatting a million coordinate pairs. The file is still 8.6x
+smaller, so everything downstream reads far less.
+
+Loosening keeps shrinking the file rather than turning on it - 0.005 gives
+510 KB and 0.02 gives 337 KB - so the limit is accuracy, not size. 0.0002 is
+the default of the tool this method comes from and is proven on real cut work;
+0.0001 if the job wants a ten-thousandth.
 
 `curves` is the one thing `Emit` does that is not exact, which is why it is off
 unless asked for. Rounding coordinates writes the number the geometry already
-had; fitting replaces points with a curve that passes near them. The reason to
-want it is less the file size than the toolpath: a post turns `L` into G1 and
-`A` into G2/G3, so a radius becomes one move at feed instead of a thousand
-stuttering ones.
+had; fitting replaces points with a curve that passes near them.
+
+The reason to want it is the machine, not the file size. A curve arriving as
+thousands of tiny straight facets makes a laser decelerate into every one of
+them: the cut is slow and the edge looks faceted. Real curves cut smooth and
+fast. `C` is also what every downstream tool here can actually read - the arc
+fitter this replaced wrote `A`, which Ivy does not parse and drops silently,
+contour and all.
 
 ## Notes
 

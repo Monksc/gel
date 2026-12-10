@@ -347,93 +347,135 @@ above.
 ### gel has no curve to emit, so it has to recover one
 
 `import_svg` is handed a flattening tolerance and returns line segments. From
-there everything — Clipper, nesting, kerning, `AddShape` — is polygons. There
-is no Bézier anywhere in the shape store, so `Emit`'s `curves` option is not
-"write out the curve", it is "look at a run of points, decide it came from an
-arc, and write that arc". `gel-lib/src/arc_fit.rs`.
+there everything - Clipper, nesting, kerning, `AddShape` - is polygons. There
+is no Bezier anywhere in the shape store, so `Emit`'s `curves` option is not
+"write out the curve", it is "look at a run of points, work out what it came
+from, and write that". `gel-lib/src/curve_fit.rs`.
 
-**Arcs, not Béziers**, even though a cubic fit compresses letterforms better.
-Everything downstream of gel is CAM, and no post has a native cubic: it
-re-flattens the Bézier and we are back to line segments having paid for the
-fit. Arcs survive to G2/G3. And the geometry that dominates a sign — circles,
-rounded corners, filleted returns — *is* circular, so the fit recovers the
-original curve rather than approximating it.
+### The method is not ours
 
-### Three things that were wrong before they were right
+It is a port of `curvefit.py`, the finish step Cedric has been running on
+milled layouts since 2026-11-09 (`tools\milling_layout\curves` on the share).
+That tool is proven on real cut work; this is the same method moved inside
+`Emit` so a layout comes out of gel finished instead of needing a second pass.
+Where the two disagree, it is right and this is wrong.
 
-**1. A yes/no fit finds almost nothing.** The first version asked "is this run
-an arc?" and stopped at the first no. A gently curved run of four points is
-within tolerance of a straight line, so it is *not* an arc — but forty points
-of the same curve are. Stopping at the short span meant every fillet wider
-than a few thousandths was rejected, then re-rejected one point later,
-forever: 6,460 arcs recovered from a job that now yields 23,615. `check`
-returns three answers, and `TooStraight` means keep looking.
+Verified against it on identical input, same tolerance, 2,763 shapes:
 
-**2. A 180-degree arc is a trap.** SVG stores an arc by its endpoints and
-radius, so a consumer solves for the centre: `h = sqrt(r^2 - (chord/2)^2)`.
-As the turn approaches 180 degrees the chord approaches `2r`, `h` approaches
-zero, and `dh/dr = r/h` blows up. Fitting up to a half turn and emitting at
-four decimals put real semicircles **0.022in** out of place — 224x the
-tolerance they were fitted to — while every arc that turned less was inside
-it. `MAX_TURN` is 120 degrees, where `h` is `r/2` and rounding stays rounding.
-It costs one extra `A` on a full circle. It also pins `large-arc-flag` at 0,
-which removes a second class of mirrored-output bug outright.
+| | segments | curves | lines | worst deviation |
+|---|---|---|---|---|
+| `curvefit.py` | 69,543 | 50,666 | 18,781 | 0.00025 in |
+| gel `Emit` | 52,715 | 33,912 | 18,803 | 0.00030 in |
 
-**3. Measuring the result needs exact arcs.** The first check flattened the
-emitted arcs at 64 steps a piece and reported 0.023in of error that was its
-own sampling. Compare a fitted path to its source by treating each `A` as a
-real circle — angle in range, radial distance; otherwise nearer endpoint — or
-the measurement is of the measurement.
+Line counts agree to 22 out of ~18,800, which is the part that matters: both
+make the same decisions about what is straight.
 
-### The grid is a run-time setting now
+### Cubics, not arcs
 
-`CLIPPER_FACTOR` was a `const`. It is `clipper_factor()` over a `OnceLock`,
-with `DEFAULT_CLIPPER_FACTOR` still 10^4, set by `gel-cli run --grid N`.
+An earlier version of this fitted circular arcs and wrote `A`. In principle
+arcs are the better shape for CAM - a post turns one into a G2/G3 move - and
+sign geometry really is circular. Two things settled it the other way:
 
-`OnceLock` rather than a plain static is the design, not an implementation
-detail. Geometry computed on two different grids in one run does not line up,
-and the failure is a hairline gap in a cut file rather than an error. Making
-the setting unrepeatable means that cannot happen. It also means **no test may
-call `set_clipper_factor`** — `cargo test` runs the crate's tests in one
-process, so one that did would silently change the grid for every geometry
-test. The validation worth testing (`check_clipper_factor`) is pure.
+* **Ivy does not read `A`.** It drops the whole contour, silently. A Johnsburg
+  sheet came out at 3,182 `.nc` lines against about 50,000, with no error
+  anywhere. Geometry that vanishes without a word is worse than geometry that
+  is 0.0002 in off.
+* **Ivy emits no G2/G3 from cubics either**, so the arc's one advantage never
+  reached a machine.
 
-The import tolerance derives from the grid (`1/N`) rather than being a second
-knob, because a tessellation finer than the grid is discarded by the first
-boolean and one coarser than it dominates everything downstream.
-`set_import_tolerance` exists for the case that really wants them apart.
+Cubics also fit a letterform in far fewer segments, because a letterform *is*
+cubics - arcs have to approximate them in pieces.
 
-A **power of ten** keeps `decimals` lossless: a multiple of 1/10000 prints
-exactly as four decimals. 30000 does not — 1/30000 is 0.0000333... — so
-`decimals` becomes a real rounding there. It is an order of magnitude inside
-any fit tolerance, so the finer-grid-then-fit workflow is fine; it is just not
-the exact round trip a power of ten gives.
+### What counts as a corner, and why it is relative
+
+Per ring: find the corners, cut there, and fit only between them, so a corner
+survives exactly rather than being rounded off. A corner is a direction change
+over 35 degrees, **or a segment more than 6x the ring's median segment
+length**.
+
+That second rule is the one that matters. A letter's straight edge is two
+points a long way apart, so a fitter that only asks whether the *points* lie
+on a curve will bend the edge between them. Using a multiple of the ring's own
+median, rather than an absolute distance, is what makes it work on artwork at
+any scale: the rule is "this segment is unlike the rest of this outline", not
+"this segment is long".
+
+`densify` is the belt to those braces: before fitting, extra points are laid
+along any segment longer than 0.01 in, so the fit is tested *between* the
+original points and not only at them.
+
+A run whose points all sit within tolerance of its own chord collapses to one
+`L`. An earlier revision of this file listed that under "not here on purpose";
+it is here now, because without it a gently curved run that is straight to
+within tolerance gets written as a curve for no gain.
+
+A run that will not fit keeps its points as `L`s rather than being forced into
+a bad curve. Soft failure, never an error, never a dropped ring.
+
+### The bug this replaced
+
+The arc fitter checked that every point of a run sat within tolerance of its
+circle, and never checked the span *between* two points. A letter's straight
+edge has points only at its two ends, so `rounded corner + straight edge +
+rounded corner` passed, and the edge was written as a shallow arc bowing
+outward through the middle.
+
+Cedric's agent found it independently on three face layouts (0.028 in on Hort
+Museum, 0.023 in on Norfolk Fire). On the artwork here it measured **0.0570 in
+at `curves: 0.0002`** and **0.0316 in at 0.0001** - and 0.0316 in at 0.00005
+as well, identical to the last digit. That is the signature: the error had a
+floor that did not respond to the tolerance at all, so no setting could have
+dialled it out.
+
+Two things about that episode are worth keeping:
+
+* The patch that came with the report used a limit of `10 x tolerance`,
+  because four `arc_fit` tests failed at `1 x`. Those fixtures spaced their
+  points far too coarsely to be output any real tessellator produces - the
+  fixtures were wrong, not the limit. Loosening to 10x would have shipped ten
+  times the requested error.
+* **The verifier had the same blind spot as the code.** It measured vertex-to-
+  path distance, which is exactly the property the fitter enforced, so it
+  confirmed the fitter against itself and reported 0.00005 in on geometry that
+  was 0.028 in out. Any check of a fit has to sample *along* the input
+  segments.
 
 ### What it is worth, measured
 
-One real job, 2,763 shapes, `styled`, `decimals: 4`:
+Same job, `decimals: 4`, measured along every segment:
 
-| | segments | emitted | worst deviation |
-|---|---|---|---|
-| default grid, lines | 987,742 | 17.2 MB | — |
-| default grid, `curves: 0.0001` | 24,826 `L` + 23,615 `A` | 1.36 MB | 0.00021 in |
-| `--grid 30000`, lines | 1,689,950 | 32.9 MB | — |
-| `--grid 30000`, `curves: 0.0001` | 25,228 `L` + 23,596 `A` | 1.52 MB | 0.00011 in |
+| `curves` | emitted | segments | `Emit` | worst deviation | shapes over 0.001 in |
+|---|---|---|---|---|---|
+| none | 17.2 MB | 987,742 | 0.28 s | - | - |
+| 0.0005 | 1.05 MB | 25,120 | - | 0.00059 in | 0 |
+| 0.0002 | 2.02 MB | 52,715 | 0.51 s | 0.00030 in | 0 |
+| 0.0001 | 2.64 MB | 79,003 | 0.69 s | 0.00025 in | 0 |
+| 0.00005 | 2.92 MB | 95,193 | - | 0.00025 in | 0 |
 
-12.6x smaller at the same grid, and *faster* to write than the line version —
-the fitting costs less than the text it saves. Three times the working
-precision costs 11% more file and halves the deviation. Both numbers are two
-orders of magnitude inside the ~1/64in (0.0156in) a sign is cut to.
+Below about 0.0001 the number stops improving: what is left is the
+`decimals: 4` rounding in the file, not the fit.
+
+Fitting cubics is *slower* than writing lines, unlike the arc fitter, which
+paid for itself by not formatting 987,742 coordinate pairs. The file is still
+8.6x smaller.
 
 **`curves` is the only thing `Emit` does that is not exact**, which is why it
 is off unless asked for. Rounding coordinates writes the number the geometry
-already had (§ `decimals`); fitting replaces points with a curve that passes
-near them. The reason to want it is less the file size than the toolpath: a
-post turns `L` into G1 and `A` into G2/G3, so a radius runs as one move at
-feed instead of a thousand that make the machine stutter audibly.
+already had; fitting replaces points with a curve that passes near them.
+
+The reason to want it is the machine. A curve arriving as thousands of tiny
+facets makes a laser decelerate into every one: slow cut, faceted edge. The
+fitted output's shortest 1% of segments are 0.00128 in against 0.00036 in for
+the raw polyline - fewer tiny moves, fewer decelerations.
 
 ### Not here on purpose
 
-Collinear-run merging. A run within tolerance of a straight line is left as
-the `L`s it already was. Collapsing it to one `L` moves *corners*, not curves,
-which is a different change with a different failure mode.
+`curvefit.py` is one step of three. `finish_layout.py` also runs `corel_slim`
+(one path per sign) before it and `shape_check` (repair self-crossing loops,
+which make Ivy skip contours) after it, then verifies shape count, area to 1%,
+winding direction and position, and prints `FINISH OK` or `FINISH FAILED`.
+
+`Emit` does none of that. On this artwork it introduces no self-crossing rings
+at all, where `curvefit.py` introduces six - but "none on this sheet" is not
+"never", and there is no check standing between a bad fit and a machine. For
+milled work `finish_layout.py` remains the fuller tool.

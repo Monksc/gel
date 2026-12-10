@@ -440,11 +440,15 @@ mod tests {
     #[test]
     fn curves_reach_the_file_only_when_asked() {
         use geo::LineString;
+        // Flattened the way a tessellator working to 0.0001in would: points
+        // further apart than that stand off the arc by more than the
+        // tolerance, and `arc_fit` refuses them.
+        let segments = (std::f64::consts::TAU / (2.0 * (1.0f64 - 0.000025).acos())).ceil() as usize;
         let circle = geo::Polygon::new(
             LineString::from(
-                (0..180)
+                (0..segments)
                     .map(|i| {
-                        let t = std::f64::consts::TAU * i as f64 / 180.0;
+                        let t = std::f64::consts::TAU * i as f64 / segments as f64;
                         (t.cos(), t.sin())
                     })
                     .collect::<Vec<(f64, f64)>>(),
@@ -473,10 +477,10 @@ mod tests {
         }
 
         let (lines, arcs) = (&emitted[0], &emitted[1]);
-        assert!(!lines.contains(" A "), "unasked-for arcs: {lines}");
-        assert!(arcs.contains(" A "), "no arcs: {arcs}");
+        assert!(!lines.contains(" C "), "unasked-for curves");
+        assert!(arcs.contains(" C "), "no curves");
         assert!(
-            arcs.len() * 4 < lines.len(),
+            arcs.len() * 3 < lines.len(),
             "{} bytes against {}",
             arcs.len(),
             lines.len()
