@@ -233,6 +233,22 @@ pub fn polygons_to_svg_styled_with(
             d, fill_attr
         );
         for (key, value) in &style.extra {
+            // A key starting with `_` groups shapes without being written.
+            //
+            // Shapes are gathered into one `<path>` per distinct style, and
+            // CorelDRAW opens one `<path>` as one object - so a key shared by
+            // a sign's shapes and differing between signs is what makes each
+            // sign import as a single object. `make_3dm_program.ps1` uses
+            // `_obj` that way in ten places.
+            //
+            // It must not reach the file: CorelDRAW imports a shape carrying
+            // an unknown `data-*` attribute as a LOCKED object. Filtering it
+            // earlier (`FilterData`) would not do - the key has to still be
+            // here, at grouping time, and gone by the time it is written.
+            // Found and first patched by Angel on ASG1, 2026-11-11.
+            if key.starts_with('_') {
+                continue;
+            }
             svg += &format!(r#" data-{}="{}""#, key, value);
         }
         if let Some(stroke) = &style.stroke {
@@ -388,5 +404,60 @@ mod tests {
                 "{value} was written with {places} decimals: {path}"
             );
         }
+    }
+
+    /// `_obj` is how `make_3dm_program.ps1` makes each sign import as one
+    /// object: the shapes of a sign share a value, different signs differ, and
+    /// shapes are gathered one `<path>` per style. The key has to do that work
+    /// and still not reach the file, because CorelDRAW locks any shape
+    /// carrying an unknown `data-*`.
+    #[test]
+    fn an_underscore_key_groups_shapes_without_being_written() {
+        let square = |x: f64| {
+            geo::Polygon::new(
+                geo::LineString::from(vec![(x, 0.0), (x + 1.0, 0.0), (x + 1.0, 1.0), (x, 1.0)]),
+                vec![],
+            )
+        };
+        let style = |obj: &str| PathStyle {
+            fill: Some("red".into()),
+            stroke: None,
+            stroke_width: None,
+            extra: vec![("_obj".to_string(), obj.to_string())],
+        };
+
+        let svg = polygons_to_svg_styled(
+            &[square(0.0), square(2.0), square(4.0)],
+            &[style("PO-1"), style("PO-1"), style("PO-2")],
+        );
+
+        assert!(
+            !svg.contains("data-_"),
+            "an underscore key must never reach the file: {svg}"
+        );
+        assert_eq!(
+            svg.matches("<path").count(),
+            2,
+            "two shapes share PO-1 and merge; PO-2 is its own object: {svg}"
+        );
+    }
+
+    /// The same keys without the underscore are written as before.
+    #[test]
+    fn an_ordinary_key_is_still_written() {
+        let square = geo::Polygon::new(
+            geo::LineString::from(vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]),
+            vec![],
+        );
+        let svg = polygons_to_svg_styled(
+            &[square],
+            &[PathStyle {
+                fill: Some("red".into()),
+                stroke: None,
+                stroke_width: None,
+                extra: vec![("sign".to_string(), "ST 4A".to_string())],
+            }],
+        );
+        assert!(svg.contains(r#"data-sign="ST 4A""#), "{svg}");
     }
 }
