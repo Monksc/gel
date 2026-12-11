@@ -19,6 +19,9 @@ use crate::*;
 /// what lets a program do per-sign work.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Instruction {
+    /// The grid and import tolerance the program needs. Applied by the host
+    /// before the SVG is read; this verifies it was.
+    Settings(Settings),
     Filter(Filter),
     Inside(Inside),
     Sort(Sort),
@@ -112,6 +115,7 @@ impl Query for Instruction {
 impl Instruction {
     fn run(&mut self, data: &mut Data) -> Result<(), String> {
         match self {
+            Instruction::Settings(q) => q.query(data),
             Instruction::Filter(q) => q.query(data),
             Instruction::Inside(q) => q.query(data),
             Instruction::Sort(q) => q.query(data),
@@ -147,6 +151,7 @@ impl Instruction {
     /// The variant's name, for error messages and run logs.
     pub fn name(&self) -> &'static str {
         match self {
+            Instruction::Settings(_) => "Settings",
             Instruction::Filter(_) => "Filter",
             Instruction::Inside(_) => "Inside",
             Instruction::Sort(_) => "Sort",

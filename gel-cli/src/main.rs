@@ -28,6 +28,10 @@ fn usage() -> String {
     give Emit a \"curves\" tolerance so the extra points come back out as\n\
     arcs rather than as coordinates. The ceiling is how far the grid can\n\
     reach before Clipper leaves native 64-bit arithmetic: 2^30/N inches.\n\n\
+    Both can be carried by the program instead, which is preferred - a saved\n\
+    program then re-runs the way it was produced:\n\
+      [{\"Settings\": {\"grid\": 20000, \"import_tolerance\": 0.000005}}, ...]\n\
+    A flag given here overrides the program.\n\n\
     Job metadata is not supplied here. Prepend it as a RunCode, the way the\n\
     quote generator will:\n      \
     jq -s 'add' vars.json library.json layout.json > composed.json"
@@ -127,21 +131,6 @@ fn run(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    // Before the SVG is read, because the importer's tolerance is derived
-    // from the grid and `OnceLock` means first read wins.
-    if let Some(grid) = parsed.grid {
-        if let Err(e) = gel::set_clipper_factor(grid) {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    }
-    if let Some(tolerance) = parsed.import_tolerance {
-        if let Err(e) = gel::set_import_tolerance(tolerance) {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    }
-
     let program_json = match std::fs::read_to_string(program_path) {
         Ok(text) => text,
         Err(e) => {
@@ -157,6 +146,32 @@ fn run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    // Both settings have to be in place before the SVG is read: the importer
+    // flattens curves against them and `OnceLock` means first read wins. The
+    // program is parsed by now, so it can carry its own - a saved program
+    // re-runs the way it was produced instead of depending on how someone
+    // typed the command. An explicit flag still wins, for experimenting.
+    let from_program = program.iter().find_map(|i| match i {
+        gel::Instruction::Settings(s) => Some(s.clone()),
+        _ => None,
+    });
+    let grid = parsed.grid.or(from_program.as_ref().and_then(|s| s.grid));
+    let tolerance = parsed
+        .import_tolerance
+        .or(from_program.as_ref().and_then(|s| s.import_tolerance));
+    if let Some(grid) = grid {
+        if let Err(e) = gel::set_clipper_factor(grid) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Some(tolerance) = tolerance {
+        if let Err(e) = gel::set_import_tolerance(tolerance) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    }
 
     let mut data = gel::Data::from_svg_path_with_style(std::path::Path::new(svg_path));
     data.debug = debug;

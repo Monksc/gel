@@ -58,3 +58,6 @@ pub use shape::*;
 pub mod nest;
 #[cfg(feature = "nest")]
 pub use nest::*;
+
+pub mod settings;
+pub use settings::*;
