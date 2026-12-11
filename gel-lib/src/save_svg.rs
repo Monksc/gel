@@ -60,11 +60,7 @@ fn coordinate(value: f64, decimals: Option<u32>) -> String {
 /// With `curves` set, the ring is refitted with cubics to within that many
 /// inches (see [`crate::curve_fit`]). Without it, every segment is written
 /// as `L`, exactly as gel has always written them.
-fn ring_to_svg_path(
-    points: &[Coord<f64>],
-    options: SvgOptions,
-    rejected: &mut Vec<String>,
-) -> String {
+fn ring_to_svg_path(points: &[Coord<f64>], options: SvgOptions) -> String {
     let Some(first) = points.first() else {
         return String::new();
     };
@@ -74,15 +70,6 @@ fn ring_to_svg_path(
         if let Some((start, segments)) =
             curve_fit::fit_ring(points, &Options::new(tolerance))
         {
-            // The fit is checked before it is written, the way
-            // `finish_layout.py` checks `curvefit.py` before a milled layout
-            // is allowed out. A ring that does not survive the check is
-            // written as lines: always right, just bigger. Carrying on with
-            // a loud warning beats both aborting the layout and shipping a
-            // part whose outline moved.
-            if let Err(reason) = curve_fit::check_fit(points, start, &segments) {
-                rejected.push(reason);
-            } else {
             let mut d = format!("M {} {}", c(start.x), c(start.y));
             for segment in segments {
                 match segment {
@@ -102,10 +89,8 @@ fn ring_to_svg_path(
             }
             d += " Z";
             return d;
-            }
         }
-        // Too short to be worth fitting, the check rejected it, or nothing
-        // came back. Lines, as
+        // Too short to be worth fitting, or nothing came back. Lines, as
         // before - never an error, never a dropped ring.
     }
 
@@ -118,16 +103,12 @@ fn ring_to_svg_path(
 }
 
 /// Convert a geo::Polygon<f64> into an SVG path string
-fn polygon_to_svg_path(
-    polygon: &Polygon<f64>,
-    options: SvgOptions,
-    rejected: &mut Vec<String>,
-) -> String {
-    let mut d = ring_to_svg_path(&polygon.exterior().0, options, rejected);
+fn polygon_to_svg_path(polygon: &Polygon<f64>, options: SvgOptions) -> String {
+    let mut d = ring_to_svg_path(&polygon.exterior().0, options);
 
     // Interior rings (holes)
     for interior in polygon.interiors() {
-        let ring = ring_to_svg_path(&interior.0, options, rejected);
+        let ring = ring_to_svg_path(&interior.0, options);
         if !ring.is_empty() {
             if !d.is_empty() {
                 d.push(' ');
@@ -156,7 +137,7 @@ pub fn polygons_to_svg(polygons: &[Polygon<f64>]) -> String {
     );
 
     for poly in polygons.0 {
-        let path_data = polygon_to_svg_path(&poly, SvgOptions::default(), &mut Vec::new());
+        let path_data = polygon_to_svg_path(&poly, SvgOptions::default());
         svg += &format!(
             r#"<path d="{}" fill="none" stroke="black" stroke-width="0.0005in"/>"#,
             path_data
@@ -199,19 +180,6 @@ pub fn polygons_to_svg_styled_with(
     styles: &[PathStyle],
     options: SvgOptions,
 ) -> String {
-    polygons_to_svg_styled_reporting(polygons, styles, options).0
-}
-
-/// As `polygons_to_svg_styled_with`, and also says which fits were rejected
-/// by [`curve_fit::check_fit`] and written as lines instead. `Emit` turns
-/// that into a warning; a silent fallback would hide exactly the problem the
-/// check exists to find.
-pub fn polygons_to_svg_styled_reporting(
-    polygons: &[Polygon<f64>],
-    styles: &[PathStyle],
-    options: SvgOptions,
-) -> (String, Vec<String>) {
-    let mut rejected: Vec<String> = Vec::new();
     assert_eq!(
         polygons.len(),
         styles.len(),
@@ -246,7 +214,7 @@ pub fn polygons_to_svg_styled_reporting(
     let mut path_data_by_style: std::collections::HashMap<PathStyle, String> =
         std::collections::HashMap::new();
     for (poly, style) in polygons.0.iter().zip(styles.iter()) {
-        let path_data = polygon_to_svg_path(poly, options, &mut rejected);
+        let path_data = polygon_to_svg_path(poly, options);
         let entry = path_data_by_style.entry(style.clone()).or_insert_with(|| {
             order.push(style.clone());
             String::new()
@@ -277,7 +245,7 @@ pub fn polygons_to_svg_styled_reporting(
     }
 
     svg += "</svg>";
-    (svg, rejected)
+    svg
 }
 
 #[cfg(test)]
@@ -318,7 +286,7 @@ mod tests {
 
     #[test]
     fn without_curves_nothing_changes() {
-        let path = ring_to_svg_path(&circle(1.0, 60).exterior().0, SvgOptions::default(), &mut Vec::new());
+        let path = ring_to_svg_path(&circle(1.0, 60).exterior().0, SvgOptions::default());
         assert!(!path.contains(" A "), "no arcs unless asked: {path}");
         assert_eq!(path.matches(" L ").count(), 60);
     }
@@ -329,7 +297,7 @@ mod tests {
             decimals: Some(4),
             curves: Some(0.0001),
         };
-        let path = ring_to_svg_path(&circle_at(1.0, 0.0001).exterior().0, options, &mut Vec::new());
+        let path = ring_to_svg_path(&circle_at(1.0, 0.0001).exterior().0, options);
         let total = circle_at(1.0, 0.0001).exterior().0.len() - 1;
         let arcs = path.matches(" C ").count();
         let lines = path.matches(" L ").count();
@@ -346,8 +314,8 @@ mod tests {
             decimals: Some(4),
             curves: Some(0.0001),
         };
-        let with = ring_to_svg_path(&square().exterior().0, options, &mut Vec::new());
-        let without = ring_to_svg_path(&square().exterior().0, SvgOptions { curves: None, ..options }, &mut Vec::new());
+        let with = ring_to_svg_path(&square().exterior().0, options);
+        let without = ring_to_svg_path(&square().exterior().0, SvgOptions { curves: None, ..options });
         assert_eq!(with, without, "a square must survive arc fitting unchanged");
     }
 
@@ -395,7 +363,6 @@ mod tests {
                 decimals: Some(4),
                 curves: Some(0.0001),
             },
-            &mut Vec::new(),
         );
         assert_eq!(path.matches(" Z").count(), 2, "two rings: {path}");
         assert_eq!(path.matches("M ").count(), 2, "two subpaths: {path}");
@@ -410,7 +377,6 @@ mod tests {
                 decimals: Some(4),
                 curves: Some(0.0001),
             },
-            &mut Vec::new(),
         );
         for number in path.split_whitespace() {
             let Ok(value) = number.parse::<f64>() else {

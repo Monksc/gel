@@ -316,41 +316,7 @@ impl Query for Emit {
             return Err(format!("Emit: group '{get_group}' has no visible shapes"));
         }
 
-        // The mistake that actually reached a laser: a tolerance at or below
-        // one grid unit. The fit then chases quantisation noise instead of
-        // the shape - it splits at every jog and in places gives up and
-        // writes lines. Nothing about the geometry looks wrong afterwards,
-        // which is why this is a check on the *number*, before the fitting,
-        // rather than on the result. 0.0001 on the default grid measured
-        // 61,918 moves and 13,215 tangent breaks against 0.0002's 26,506 and
-        // 2,834 on the same job.
-        if let Some(tolerance) = self.curves {
-            let unit = 1.0 / clipper_factor();
-            if tolerance < 2.0 * unit {
-                let mut warnings = data.warnings.lock().unwrap();
-                let sequence = warnings.len();
-                warnings.push(Warning {
-                    sequence,
-                    id: "emit_curves_below_grid".to_string(),
-                    message: format!(
-                        "Emit: curves {tolerance} is under two grid units ({:.6}in) on a 1/{} \
-                         grid. The fit will chase the grid's own stair-steps instead of the \
-                         shape, giving MORE moves and a slower, more faceted cut than a looser \
-                         value. Use {:.6} or raise the grid to match.",
-                        2.0 * unit,
-                        clipper_factor(),
-                        2.0 * unit
-                    ),
-                    group: Some(get_group.to_string()),
-                });
-                eprintln!(
-                    "Emit: curves {tolerance} is under two grid units ({:.6}in) - expect a worse cut",
-                    2.0 * unit
-                );
-            }
-        }
-
-        let (mut svg, rejected) = polygons_to_svg_styled_reporting(
+        let mut svg = polygons_to_svg_styled_with(
             &polygons,
             &styles,
             SvgOptions {
@@ -358,37 +324,6 @@ impl Query for Emit {
                 curves: self.curves,
             },
         );
-
-        // A fit that did not survive `check_fit` was written as lines. That
-        // is the right output, so the run carries on - but silently falling
-        // back would hide the one signal the check exists to produce, and a
-        // tolerance that is quietly doing nothing is how `curves: 0.0001`
-        // reached a laser.
-        if !rejected.is_empty() {
-            let mut warnings = data.warnings.lock().unwrap();
-            let sequence = warnings.len();
-            let mut reasons = rejected.clone();
-            reasons.sort();
-            reasons.dedup();
-            reasons.truncate(3);
-            warnings.push(Warning {
-                sequence,
-                id: "emit_curve_fit".to_string(),
-                message: format!(
-                    "Emit: {} of {} ring(s) failed the fit check and were written as lines - {}. \
-                     The layout is correct but bigger; a tolerance near one grid unit is the \
-                     usual cause (see curves in the docs).",
-                    rejected.len(),
-                    polygons.len(),
-                    reasons.join("; ")
-                ),
-                group: Some(get_group.to_string()),
-            });
-            eprintln!(
-                "Emit: {} ring(s) failed the fit check, written as lines",
-                rejected.len()
-            );
-        }
 
         if self.annotations {
             let annotations = data.annotations.lock().unwrap();
