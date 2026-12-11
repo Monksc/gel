@@ -130,10 +130,30 @@ The tolerance is honoured and keeps being honoured all the way down - ask for
 the checker's own sampling, not the fit.
 
 Note the first row. Flattening at the default grid is already accurate to
-0.00003 in, thirty times finer than a 0.0001 fit, so **raising the grid does
-not buy accuracy here** - measured at 10,000 / 20,000 / 30,000 and 60,000, all
-the same, while `Emit` goes from 0.60 s to 1.20 s. The fit tolerance is the
-bottleneck, so tighten `curves`, not the grid.
+0.00003 in, so on artwork that is only imported and emitted, raising the grid
+buys nothing - measured at 10,000 / 20,000 / 30,000 and 60,000, all identical.
+
+That is not the whole story, and the table above is not the number to design
+around. **Deviation is not what a laser feels; tangent breaks are.** Once a
+program *offsets* (every cut file does - kerf), the result is quantised onto
+the grid, which leaves one-unit jogs along every curve. Each is a sharp turn.
+Measured on a real 182-sign Trotec job:
+
+| `curves` | grid | moves | tangent breaks |
+|---|---|---|---|
+| 0.0002 | 1/10,000 | 26,506 | 2,834 |
+| 0.0002 | 1/20,000 + `--import-tolerance 0.000005` | 27,517 | 2,636 |
+| 0.0001 | 1/10,000 | 61,918 | 13,215 |
+| 0.0001 | 1/20,000 + `--import-tolerance 0.000005` | 45,369 | 4,081 |
+
+So **a tolerance near one grid unit is the thing to avoid**: 0.0001 on the
+default grid is four times worse than 0.0002, because the fit is tracking
+quantisation noise instead of the shape. Keep `curves` at two grid units or
+more. If a job wants a ten-thousandth, raise the grid with it.
+
+The ceiling is the artwork. On a synthetic circle the breaks stay flat at four
+while the tolerance tightens tenfold; on real artwork from a PDF they climb,
+because the wobble being reproduced is genuinely there.
 
 Fitting is *slower* than writing lines - 0.61 s against 0.35 s at full
 precision - unlike the arc fitter it replaced, which paid for itself by not
@@ -142,7 +162,7 @@ formatting 987,742 coordinate pairs. The file is 6x smaller.
 Loosening keeps shrinking the file rather than turning on it - 0.005 gives
 510 KB and 0.02 gives 337 KB - so the limit is accuracy, not size. 0.0002 is
 the default of the tool this method comes from and is proven on real cut work;
-0.0001 if the job wants a ten-thousandth.
+0.0001 only together with a finer grid, per the table above.
 
 `curves` is the one thing `Emit` does that is not exact, which is why it is off
 unless asked for. Rounding coordinates writes the number the geometry already

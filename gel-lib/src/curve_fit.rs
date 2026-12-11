@@ -89,6 +89,16 @@ pub struct Options {
     /// Inches. Extra points are laid along any segment longer than this
     /// before fitting, so the fit is checked between the original points.
     pub densify_step: f64,
+    /// Radians. A turn over this between two *long* segments is a corner
+    /// even though it is under `corner_angle`. A tessellated curve has no
+    /// long segments, so this cannot fire inside one.
+    pub shallow_angle: f64,
+    /// Inches. Directions are measured from this far away, so a jog shorter
+    /// than it cannot set the direction. Offsetting on an integer grid leaves
+    /// one-unit stair-steps along a curve, each a 90-120 degree turn; without
+    /// this every one of them reads as a corner and the curve is cut at all
+    /// of them. Two grid units by default.
+    pub min_segment: f64,
     /// Recognise a braille-sized round outline and emit it as an exact
     /// circle in four cubics.
     pub dots: bool,
@@ -101,6 +111,8 @@ impl Options {
             corner_angle: 35f64.to_radians(),
             long_segment: 6.0,
             densify_step: 0.01,
+            shallow_angle: 10f64.to_radians(),
+            min_segment: 0.0002,
             dots: true,
         }
     }
@@ -366,10 +378,43 @@ fn collinear(run: &[Coord<f64>], tolerance: f64) -> bool {
         .all(|&p| (ab.x * (p.y - a.y) - ab.y * (p.x - a.x)).abs() / length <= tolerance)
 }
 
+/// How many vertices to walk past when looking for a direction.
+const LOOK: usize = 8;
+
+/// The direction into `i`, measured from the last vertex at least `min_len`
+/// back. Walking past the short segments is what stops a one-grid-unit
+/// stair-step from reading as a 90 degree corner.
+fn direction_back(points: &[Coord<f64>], i: usize, min_len: f64) -> Coord<f64> {
+    let n = points.len();
+    let mut j = i;
+    for _ in 0..LOOK.min(n - 1) {
+        j = (j + n - 1) % n;
+        let v = sub(points[i], points[j]);
+        if norm(v) >= min_len {
+            return v;
+        }
+    }
+    sub(points[i], points[(i + n - 1) % n])
+}
+
+/// The direction out of `i`, measured the same way.
+fn direction_forward(points: &[Coord<f64>], i: usize, min_len: f64) -> Coord<f64> {
+    let n = points.len();
+    let mut j = i;
+    for _ in 0..LOOK.min(n - 1) {
+        j = (j + 1) % n;
+        let v = sub(points[j], points[i]);
+        if norm(v) >= min_len {
+            return v;
+        }
+    }
+    sub(points[(i + 1) % n], points[i])
+}
+
 /// The indices a ring must be cut at before fitting.
 fn corners(points: &[Coord<f64>], options: &Options) -> Vec<usize> {
     let n = points.len();
-    let mut lengths: Vec<f64> = (0..n)
+    let lengths: Vec<f64> = (0..n)
         .map(|i| norm(sub(points[(i + 1) % n], points[i])))
         .collect();
     let mut sorted = lengths.clone();
@@ -383,15 +428,24 @@ fn corners(points: &[Coord<f64>], options: &Options) -> Vec<usize> {
 
     let mut out = Vec::new();
     for i in 0..n {
-        let incoming = sub(points[i], points[(i + n - 1) % n]);
-        let outgoing = sub(points[(i + 1) % n], points[i]);
+        let before = lengths[(i + n - 1) % n];
+        let after = lengths[i];
+        let incoming = direction_back(points, i, options.min_segment);
+        let outgoing = direction_forward(points, i, options.min_segment);
         let cross = incoming.x * outgoing.y - incoming.y * outgoing.x;
         let angle = cross.atan2(dot(incoming, outgoing)).abs();
-        if angle > options.corner_angle || norm(incoming) > long || lengths[i] > long {
+
+        // Two long segments meeting at a shallow angle. The median rule
+        // cannot see this one: on a ring that is straight all the way round
+        // the median is long too, so nothing is 6x it.
+        let between_long_runs = before > options.densify_step
+            && after > options.densify_step
+            && angle > options.shallow_angle;
+
+        if angle > options.corner_angle || between_long_runs || before > long || after > long {
             out.push(i);
         }
     }
-    lengths.clear();
     out
 }
 
@@ -695,6 +749,95 @@ mod tests {
         assert!(
             flat.iter().any(|p| norm(sub(*p, corner)) < 1e-9),
             "the corner at (1, 0) was cut"
+        );
+    }
+
+    /// These two guard the *properties*; they are not proof the rules are
+    /// load-bearing - neither synthetic ring I could build reproduced the
+    /// real failure. The evidence for the rules is the end-to-end A/B on
+    /// Larry's Minnesota job: with them 26,506 moves / 2,834 tangent breaks,
+    /// without them 31,621 / 2,950 (his published figures, reproduced to the
+    /// digit).
+    ///
+    /// Larry's "4", 2026-12-10: the diagonal meets the short left edge at
+    /// about 30 degrees. That is under `corner_angle`, and on a ring that is
+    /// straight the whole way round the median segment is long too, so
+    /// nothing is 6x it either. Both guards missed it and the fitter ran
+    /// through a corner, laying the diagonal down as collinear cubics with a
+    /// cluster of points at the tip.
+    #[test]
+    fn a_shallow_corner_between_two_long_edges_is_a_corner() {
+        // A thin wedge: out along x, back at 30 degrees. Every edge straight.
+        let tip = Coord { x: 0.0, y: 0.0 };
+        let angle = 30f64.to_radians();
+        // Quantised onto the grid, as everything that has been through an
+        // offset is. Perfectly exact edges are collapsed by `collinear`
+        // before the fitter ever sees them, which is not the case Larry hit.
+        let grid = 0.0001;
+        let snap = |v: f64| (v / grid).round() * grid;
+        let mut points = Vec::new();
+        for i in 1..=20 {
+            let t = i as f64 * 0.06;
+            points.push(Coord {
+                x: snap(t),
+                y: snap(0.0),
+            });
+        }
+        for i in (1..=20).rev() {
+            let t = i as f64 * 0.06;
+            points.push(Coord {
+                x: snap(t * angle.cos()),
+                y: snap(t * angle.sin()),
+            });
+        }
+        points.push(tip);
+
+        let (_, segments) = fit_ring(&points, &Options::new(0.0002)).expect("should fit");
+        let curved = segments
+            .iter()
+            .filter(|s| matches!(s, Segment::Cubic(..)))
+            .count();
+        assert_eq!(
+            curved, 0,
+            "a wedge of straight edges must stay straight, got {segments:?}"
+        );
+    }
+
+    /// Offsetting on an integer grid leaves one-unit jogs along a curve, each
+    /// a sharp turn. Measured from one vertex to the next they look like
+    /// corners, and cutting the fit at every one shatters the curve - the
+    /// letter o went to 87 nodes with 85 tangent breaks at `curves` 0.0001.
+    /// Directions are taken from `min_segment` away so the jogs are seen for
+    /// what they are.
+    #[test]
+    fn grid_stair_steps_do_not_shatter_a_curve() {
+        let grid = 0.0001;
+        let radius = 0.18;
+        let count = 400;
+        let points: Vec<Coord<f64>> = (0..count)
+            .map(|i| {
+                let t = i as f64 / count as f64 * std::f64::consts::TAU;
+                // Quantised onto the grid, exactly as an offset leaves it.
+                Coord {
+                    x: ((radius * t.cos()) / grid).round() * grid,
+                    y: ((radius * t.sin()) / grid).round() * grid,
+                }
+            })
+            .collect();
+
+        let (_, segments) = fit_ring(&points, &Options::new(0.0002)).expect("should fit");
+        assert!(
+            segments.len() <= 24,
+            "a quantised circle should stay a handful of curves, got {}",
+            segments.len()
+        );
+        let lines = segments
+            .iter()
+            .filter(|s| matches!(s, Segment::Line(_)))
+            .count();
+        assert!(
+            lines <= 2,
+            "the fitter should not fall back to lines on a quantised circle, got {lines}"
         );
     }
 

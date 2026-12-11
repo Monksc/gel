@@ -165,12 +165,20 @@ pub struct Emit {
     /// Left out, coordinates are written in full, as they always were.
     #[serde(default)]
     pub decimals: Option<u32>,
-    /// Fit circular arcs back onto runs of tessellated points, to within
-    /// this many inches, and write them as SVG `A` commands.
+    /// Fit cubic curves back onto runs of tessellated points, to within this
+    /// many inches, and write them as SVG `C` commands.
     ///
-    /// 0.0001 is the natural value at the default grid - the same tolerance
-    /// the importer flattened the curves with in the first place, so the
-    /// round trip is about 0.0002in on geometry cut to roughly 1/64in.
+    /// **0.0002 is the value to use.** It has to stay comfortably above the
+    /// grid: at 1/10000 a 0.0001 tolerance is one grid unit, so the fit is
+    /// chasing quantisation noise rather than the shape, splits at every jog,
+    /// and eventually gives up and writes lines. Measured on a real 182-sign
+    /// Trotec job, 0.0002 gives 26,506 moves and 2,834 tangent breaks against
+    /// 0.0001's 61,918 and 13,215 - tighter is four times worse, not better.
+    ///
+    /// If a job genuinely needs a ten-thousandth, raise the grid with it:
+    /// `--grid 20000 --import-tolerance 0.000005` takes that same 0.0001 run
+    /// to 45,369 moves and 4,081 breaks. The rule is that `curves` wants to
+    /// be at least two grid units.
     ///
     /// This is the one thing `Emit` does that is not exact. Rounding
     /// coordinates writes the number the geometry already had; this
