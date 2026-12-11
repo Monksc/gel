@@ -491,6 +491,95 @@ fn circle_segments(centre: Coord<f64>, r: f64) -> Vec<Segment> {
 
 /// Fits one closed ring. Returns where the path should start and what
 /// follows, or `None` to leave the ring exactly as it came in.
+/// Samples a fitted ring back into points, so it can be compared with what
+/// went in.
+fn flatten_fit(start: Coord<f64>, segments: &[Segment], per_curve: usize) -> Vec<Coord<f64>> {
+    let mut out = vec![start];
+    let mut from = start;
+    for segment in segments {
+        match *segment {
+            Segment::Line(to) => {
+                out.push(to);
+                from = to;
+            }
+            Segment::Cubic(first, second, to) => {
+                for step in 1..=per_curve {
+                    let t = step as f64 / per_curve as f64;
+                    out.push(bezier(&[from, first, second, to], t));
+                }
+                from = to;
+            }
+        }
+    }
+    out
+}
+
+/// Twice the signed area. Sign is the winding direction, magnitude the area.
+fn signed_area(points: &[Coord<f64>]) -> f64 {
+    let n = points.len();
+    (0..n)
+        .map(|i| {
+            let a = points[i];
+            let b = points[(i + 1) % n];
+            a.x * b.y - b.x * a.y
+        })
+        .sum::<f64>()
+        / 2.0
+}
+
+/// How much the fit may move a ring's area: Cedric's rule from
+/// `finish_layout.py` - one percent, plus a floor so a tiny shape is not
+/// held to a percentage of almost nothing.
+const AREA_FRACTION: f64 = 0.01;
+const AREA_FLOOR: f64 = 2e-5;
+
+/// Checks a fit against the points it came from, the way `finish_layout.py`
+/// checks `curvefit.py` before a milled layout is allowed out.
+///
+/// # Why this exists
+///
+/// The fitter already enforces its own tolerance, so this is not a second
+/// opinion on the same question - it is the question the fitter cannot ask
+/// about itself. `fit_run` checks that every *input point* is within
+/// tolerance of the curve. It has nothing to say about what the curve does
+/// between those points, and that is where a bad fit shows: a bulge, a loop,
+/// a reversal. Area catches all three at once, because a curve that wanders
+/// off and comes back encloses a different amount of space, and one that
+/// reverses direction encloses a negative amount.
+///
+/// What it does **not** catch, measured rather than assumed: a tolerance set
+/// too near the grid. At `curves: 0.0001` on a 1/10000 grid the fit shatters
+/// into short pieces and in places falls back to lines - and every one of
+/// those rings passes this check, because a shattered fit still hugs the
+/// shape and encloses the same area. Zero rejections on the 182-sign job
+/// that was four times worse to cut. That mistake is caught by the grid
+/// guard in `Emit`, not here.
+///
+/// Returns the reason it failed, for a warning. The caller falls back to
+/// lines: a ring written the old way is always right, just bigger.
+pub fn check_fit(
+    points: &[Coord<f64>],
+    start: Coord<f64>,
+    segments: &[Segment],
+) -> Result<(), String> {
+    let before = signed_area(points);
+    let after = signed_area(&flatten_fit(start, segments, 64));
+
+    if before != 0.0 && after != 0.0 && (before < 0.0) != (after < 0.0) {
+        return Err(format!(
+            "winding reversed (area {before:.6} -> {after:.6})"
+        ));
+    }
+    let allowed = AREA_FRACTION * before.abs() + AREA_FLOOR;
+    if (before - after).abs() > allowed {
+        return Err(format!(
+            "area moved {:.6} -> {:.6}, over the {:.6} allowed",
+            before, after, allowed
+        ));
+    }
+    Ok(())
+}
+
 pub fn fit_ring(points: &[Coord<f64>], options: &Options) -> Option<(Coord<f64>, Vec<Segment>)> {
     let points = distinct(points);
     let n = points.len();
@@ -839,6 +928,53 @@ mod tests {
             lines <= 2,
             "the fitter should not fall back to lines on a quantised circle, got {lines}"
         );
+    }
+
+    /// The check has to pass everything the fitter legitimately produces, or
+    /// it is worse than no check: a layout written as lines because of a
+    /// false alarm is bigger and slower for no reason.
+    #[test]
+    fn a_good_fit_passes_the_check() {
+        for tolerance in [0.0005, 0.0002, 0.0001] {
+            let mut points = arc((0.0, 0.0), 1.0, 0.0, 2.0 * PI, tolerance);
+            points.pop();
+            let (start, segments) = fit_ring(&points, &Options::new(tolerance)).unwrap();
+            assert!(
+                check_fit(&points, start, &segments).is_ok(),
+                "tolerance {tolerance} rejected a good fit"
+            );
+        }
+    }
+
+    /// A fit that runs backwards cuts the shape inside out. Cedric's
+    /// `finish_layout.py` checks the sign of the area for this reason.
+    #[test]
+    fn a_reversed_ring_is_caught() {
+        let mut points = arc((0.0, 0.0), 1.0, 0.0, 2.0 * PI, TOL);
+        points.pop();
+        let (start, segments) = fit_ring(&points, &Options::new(TOL)).unwrap();
+        let mut backwards: Vec<Coord<f64>> = points.clone();
+        backwards.reverse();
+        let err = check_fit(&backwards, start, &segments).unwrap_err();
+        assert!(err.contains("winding reversed"), "{err}");
+    }
+
+    /// The case area is really for: a curve that leaves the points and comes
+    /// back. Every input point can still be within tolerance while the shape
+    /// between them is wrong.
+    #[test]
+    fn a_fit_that_encloses_the_wrong_area_is_caught() {
+        let mut points = arc((0.0, 0.0), 1.0, 0.0, 2.0 * PI, TOL);
+        points.pop();
+        let (start, _) = fit_ring(&points, &Options::new(TOL)).unwrap();
+        // A "fit" that cuts straight across instead of going round.
+        let half = Coord {
+            x: -start.x,
+            y: -start.y,
+        };
+        let err = check_fit(&points, start, &[Segment::Line(half), Segment::Line(start)])
+            .unwrap_err();
+        assert!(err.contains("area moved"), "{err}");
     }
 
     #[test]
