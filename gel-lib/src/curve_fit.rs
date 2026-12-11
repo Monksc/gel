@@ -449,6 +449,66 @@ fn corners(points: &[Coord<f64>], options: &Options) -> Vec<usize> {
     out
 }
 
+/// Folds a vertex into the one before it when they are closer than `within`.
+///
+/// Offsetting on an integer grid leaves one-unit stair-steps (0.0001in, or
+/// 0.00014in on the diagonal) along every curve and at the ends of straight
+/// edges. To a laser two points that close are one point, and keeping both
+/// costs two sharp turns. Worse, at the end of a straight edge the jog became
+/// the last segment of the curve before it, which sent that curve in
+/// backwards - Larry's 0.0012in hook, 2026-12-10. With `within` no larger than
+/// the tolerance, every dropped point is still within tolerance of the path.
+fn merge_close(points: &[Coord<f64>], within: f64) -> Vec<Coord<f64>> {
+    let mut out: Vec<Coord<f64>> = Vec::with_capacity(points.len());
+    for &p in points {
+        if out.last().is_none_or(|&q| norm(sub(p, q)) >= within) {
+            out.push(p);
+        }
+    }
+    // The ring closes on itself: the last point can sit on top of the first.
+    while out.len() > 1 && norm(sub(out[out.len() - 1], out[0])) < within {
+        out.pop();
+    }
+    out
+}
+
+/// The directions a run should leave its start cut along (`t1`) and arrive
+/// at its end cut along (`t2`, pointing back into the run, as `fit_run`
+/// wants it).
+///
+/// The fitter's ends used to take these from the run's own first and last
+/// segment - a chord of the curve, half a step off its true tangent. Where a
+/// curve runs into a straight edge that left a 0.5-2 degree break: ~2,300 of
+/// the ~2,800 kinks on Larry's Minnesota job at `curves` 0.0002, 2026-12-10.
+///
+/// So: at a real corner (a turn over `shallow_angle`) each side keeps its own
+/// direction, measured past short segments as `corners` measures it. At a
+/// smooth cut both sides share ONE direction, so the path has no break there:
+/// the straight run's own direction when the neighbour is emitted as a
+/// straight line (the edge is exact; the curve bends to meet it), otherwise
+/// the average of the two sides (the arbitrary cuts on a ring with no
+/// corners).
+fn cut_direction(
+    points: &[Coord<f64>],
+    i: usize,
+    straight_before: Option<Coord<f64>>,
+    straight_after: Option<Coord<f64>>,
+    options: &Options,
+) -> (Coord<f64>, Coord<f64>) {
+    let incoming = unit(direction_back(points, i, options.min_segment));
+    let outgoing = unit(direction_forward(points, i, options.min_segment));
+    let cross = incoming.x * outgoing.y - incoming.y * outgoing.x;
+    let turn = cross.atan2(dot(incoming, outgoing)).abs();
+    if turn > options.shallow_angle {
+        return (incoming, outgoing);
+    }
+    let shared = match (straight_before, straight_after) {
+        (Some(d), _) | (None, Some(d)) => unit(d),
+        (None, None) => unit(add(incoming, outgoing)),
+    };
+    (shared, shared)
+}
+
 /// Detects a braille dot and returns its centre and radius.
 fn dot_circle(points: &[Coord<f64>]) -> Option<(Coord<f64>, f64)> {
     let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
@@ -492,7 +552,7 @@ fn circle_segments(centre: Coord<f64>, r: f64) -> Vec<Segment> {
 /// Fits one closed ring. Returns where the path should start and what
 /// follows, or `None` to leave the ring exactly as it came in.
 pub fn fit_ring(points: &[Coord<f64>], options: &Options) -> Option<(Coord<f64>, Vec<Segment>)> {
-    let points = distinct(points);
+    let points = merge_close(&distinct(points), options.min_segment.min(options.tolerance));
     let n = points.len();
     if n < MIN_POINTS {
         return None;
@@ -525,19 +585,40 @@ pub fn fit_ring(points: &[Coord<f64>], options: &Options) -> Option<(Coord<f64>,
     offsets.dedup();
     offsets.push(n);
 
+    // Which runs come out as straight lines - needed before fitting any of
+    // them, because a curve takes its end direction from a straight
+    // neighbour (`cut_direction`).
+    let runs: Vec<&[Coord<f64>]> = offsets
+        .windows(2)
+        .map(|pair| &rotated[pair[0]..=pair[1]])
+        .filter(|run| run.len() >= 2)
+        .collect();
+    let straight: Vec<Option<Coord<f64>>> = runs
+        .iter()
+        .map(|run| {
+            (run.len() == 2 || collinear(run, options.tolerance))
+                .then(|| sub(*run.last().unwrap(), run[0]))
+        })
+        .collect();
+    let cut_at = |k: usize| -> usize {
+        // The ring index of run k's first point.
+        let first = runs[k][0];
+        points.iter().position(|&p| p == first).unwrap_or(0)
+    };
+
+    let m = runs.len();
     let mut out = Vec::new();
-    for pair in offsets.windows(2) {
-        let run = &rotated[pair[0]..=pair[1]];
-        if run.len() < 2 {
-            continue;
-        }
-        if run.len() == 2 || collinear(run, options.tolerance) {
+    for k in 0..m {
+        let run = runs[k];
+        if straight[k].is_some() {
             out.push(Segment::Line(*run.last().unwrap()));
             continue;
         }
         let dense = densify(run, options.densify_step);
-        let t1 = unit(sub(dense[1], dense[0]));
-        let t2 = unit(sub(dense[dense.len() - 2], dense[dense.len() - 1]));
+        let before = straight[(k + m - 1) % m];
+        let after = straight[(k + 1) % m];
+        let t1 = cut_direction(&points, cut_at(k), before, None, options).1;
+        let t2 = scale(cut_direction(&points, cut_at((k + 1) % m), None, after, options).0, -1.0);
         out.extend(fit_run(&dense, t1, t2, options, 0));
     }
 
@@ -628,10 +709,17 @@ mod tests {
     /// A letter stem: 1/8in rounded bottom corners, a 3/4in straight bottom
     /// edge, square top.
     fn stem() -> Vec<Coord<f64>> {
+        stem_at(TOL)
+    }
+
+    /// The stem with its corners tessellated for `tolerance`: chords that sag
+    /// a quarter of it inside the true arc, as a tessellator working to that
+    /// tolerance would leave them.
+    fn stem_at(tolerance: f64) -> Vec<Coord<f64>> {
         let mut points = vec![Coord { x: 0.0, y: 0.5 }];
-        points.extend(arc((0.125, 0.125), 0.125, PI, 1.5 * PI, TOL));
+        points.extend(arc((0.125, 0.125), 0.125, PI, 1.5 * PI, tolerance));
         points.push(Coord { x: 0.875, y: 0.0 });
-        points.extend(arc((0.875, 0.125), 0.125, 1.5 * PI, 2.0 * PI, TOL));
+        points.extend(arc((0.875, 0.125), 0.125, 1.5 * PI, 2.0 * PI, tolerance));
         points.push(Coord { x: 1.0, y: 0.5 });
         points
     }
@@ -676,7 +764,12 @@ mod tests {
     #[test]
     fn the_tolerance_is_the_tolerance() {
         for tolerance in [0.0005, 0.0002, 0.0001, 0.00005] {
-            let points = stem();
+            // Tessellated for the tolerance under test. With the 0.0002
+            // stem the input's own chords sag 0.00005in, so at a 0.00005
+            // fit the test measured the input's error, not the fit's: a fit
+            // that follows the true arc (as the curve now does from a
+            // straight edge into a corner) read as 0.000068.
+            let points = stem_at(tolerance);
             let (start, segments) =
                 fit_ring(&points, &Options::new(tolerance)).expect("a stem fits");
             let worst = worst_deviation(&points, start, &segments);
@@ -878,6 +971,90 @@ mod tests {
                 worst_deviation(&points, start, &segments) <= TOL,
                 "scale {scale_factor}"
             );
+        }
+    }
+
+    /// Tangent at the start / end of an emitted segment, pointing forward.
+    fn tangents_of(from: Coord<f64>, segment: &Segment) -> (Coord<f64>, Coord<f64>) {
+        match *segment {
+            Segment::Line(p) => (sub(p, from), sub(p, from)),
+            Segment::Cubic(a, b, p) => (
+                if norm(sub(a, from)) > 1e-15 { sub(a, from) } else { sub(b, from) },
+                if norm(sub(p, b)) > 1e-15 { sub(p, b) } else { sub(p, a) },
+            ),
+        }
+    }
+
+    /// Every join between a straight line and a curve, as the turn in
+    /// degrees from one to the next. Corners between two lines are not joins
+    /// of this kind and are skipped.
+    fn line_curve_turns(start: Coord<f64>, segments: &[Segment]) -> Vec<f64> {
+        let mut from = start;
+        let mut spans = Vec::new();
+        for s in segments {
+            let (a, b) = tangents_of(from, s);
+            spans.push((matches!(s, Segment::Line(_)), a, b));
+            from = match *s {
+                Segment::Line(p) | Segment::Cubic(_, _, p) => p,
+            };
+        }
+        let mut turns = Vec::new();
+        for i in 0..spans.len() {
+            let (line_before, _, out) = spans[(i + spans.len() - 1) % spans.len()];
+            let (line_after, inc, _) = spans[i];
+            if line_before != line_after {
+                let cross = out.x * inc.y - out.y * inc.x;
+                turns.push(cross.atan2(dot(out, inc)).abs().to_degrees());
+            }
+        }
+        turns
+    }
+
+    /// The stem's straight edges run into its rounded corners tangentially -
+    /// so the emitted path must too. Taking the curve's end direction from
+    /// its own first chord left a 1-2 degree break at every such join, which
+    /// was ~2,300 of the ~2,800 kinks on Larry's Minnesota job.
+    #[test]
+    fn a_straight_edge_flows_into_a_curve_without_a_break() {
+        let points = stem();
+        let (start, segments) = fit_ring(&points, &Options::new(TOL)).expect("a stem fits");
+        let turns = line_curve_turns(start, &segments);
+        assert!(!turns.is_empty(), "expected line/curve joins, got {segments:?}");
+        for t in &turns {
+            assert!(*t < 0.5, "a {t:.2} degree break where a line meets a curve: {turns:?}");
+        }
+        assert!(worst_deviation(&points, start, &segments) <= TOL);
+    }
+
+    /// Larry's hook, 2026-12-10, rebuilt: a curve whose last segment is a
+    /// one-grid-unit diagonal stair-step, then a long straight edge carrying
+    /// on in the curve's direction. Taking the curve's arrival direction from
+    /// that jog sent it in backwards, through a 0.0012in hook.
+    #[test]
+    fn a_stair_step_before_a_straight_edge_does_not_hook() {
+        let grid = 0.0001;
+        let snap = |v: f64| (v / grid).round() * grid;
+        let mut points: Vec<Coord<f64>> = arc((0.0, 0.0), 0.3, 0.0, 35f64.to_radians(), TOL)
+            .into_iter()
+            .map(|p| Coord { x: snap(p.x), y: snap(p.y) })
+            .collect();
+        let end = *points.last().unwrap();
+        let jog = Coord { x: end.x - grid, y: end.y - grid };
+        points.push(jog);
+        let heading = 125f64.to_radians();
+        let far = Coord {
+            x: snap(jog.x + 0.45 * heading.cos()),
+            y: snap(jog.y + 0.45 * heading.sin()),
+        };
+        points.push(far);
+        points.push(Coord { x: far.x, y: -0.2 });
+        points.push(Coord { x: 0.3, y: -0.2 });
+
+        let (start, segments) = fit_ring(&points, &Options::new(TOL)).expect("should fit");
+        let worst = worst_deviation(&points, start, &segments);
+        assert!(worst <= 1.5 * TOL, "the fit strays {worst:.5}in - a hook: {segments:?}");
+        for t in line_curve_turns(start, &segments) {
+            assert!(t < 3.0, "a {t:.2} degree break at a line/curve join: {segments:?}");
         }
     }
 }
