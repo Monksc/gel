@@ -609,38 +609,57 @@ fn kern(settings: Settings, data: &mut Data) -> Result<(), String> {
 
             for (index, shape) in new_inner_shapes_additions {
                 inner_shapes.remove(&index);
-                new_inner_shapes.push(shape);
+                // A moved inner shape is the same shape, so its source
+                // travels with it.
+                new_inner_shapes.push((index, shape));
             }
 
-            new_group.push(node.value.1);
+            new_group.push((node.value.0, node.value.1));
         }
     }
 
     let mut shapes = data.shapes.lock().unwrap();
+    let mut store = data.shape_data.lock().unwrap();
+    store.resize(shapes.len(), serde_json::Map::new());
+
     let mut group_indexes = Vec::new();
-    for group in new_group {
+    for (group_index, group) in new_group {
         let mut g_index = Vec::new();
+
+        // Kerning arranges existing art, so the kerned shapes carry the data
+        // of the group they came from. The group is merged rather than matched
+        // shape by shape because `kern_group` sorts its shapes into reading
+        // order first, which breaks any index-for-index pairing - so letters
+        // of one colour keep it, and a group of mixed colours takes the first.
+        let mut carried = serde_json::Map::new();
+        for &src in kerned_group.get(group_index).into_iter().flatten() {
+            let from = store.get(src).cloned().unwrap_or_default();
+            crate::merge_shape_data(&mut carried, &from);
+        }
 
         for polygon in group {
             g_index.push(shapes.len());
             shapes.push(polygon);
+            store.push(carried.clone());
         }
 
         group_indexes.push(g_index);
     }
 
-    // Inner shapes adds
+    // Inner shapes adds. These keep an exact source each, kerned or not.
     let mut inner_groups = Vec::new();
     let inner_iter = inner_shapes
         .into_iter()
-        .map(|index| shapes[index].clone())
-        .collect::<Vec<Polygon>>()
+        .map(|index| (index, shapes[index].clone()))
+        .collect::<Vec<(usize, Polygon)>>()
         .into_iter()
         .chain(new_inner_shapes.into_iter());
 
-    for shape in inner_iter {
+    for (source, shape) in inner_iter {
         inner_groups.push(vec![shapes.len()]);
         shapes.push(shape);
+        let carried = store.get(source).cloned().unwrap_or_default();
+        store.push(carried);
     }
 
     let mut groups = data.groups.lock().unwrap();

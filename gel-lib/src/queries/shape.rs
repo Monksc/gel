@@ -106,14 +106,19 @@ impl Query for AddShape {
 
         let mut shapes = data.shapes.lock().unwrap();
         let mut depths = data.depths.lock().unwrap();
+        let mut store = data.shape_data.lock().unwrap();
         let mut groups = data.groups.lock().unwrap();
+        // Built from coordinates, not derived from anything: there is no
+        // source to carry data from. `SetData` is how a program styles it.
         write_result_slot(
             &mut shapes,
             &mut depths,
+            &mut store,
             &mut groups,
             &set_group,
             set_index,
             vec![polygon],
+            SourceData::None,
         );
         Ok(())
     }

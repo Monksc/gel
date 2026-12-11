@@ -255,11 +255,14 @@ impl Query for Nest {
         // `gel-mcp`'s place_groups_and_render uses: rotate about the shape's
         // own centroid, then translate so that centroid lands where the
         // packer put it.
-        let mut per_sheet: Vec<Vec<geo::Polygon>> = Vec::new();
+        // Each placed shape is the *same* shape moved onto a sheet, so its
+        // source index travels with it and its data comes along.
+        let mut per_sheet: Vec<(Vec<geo::Polygon>, Vec<usize>)> = Vec::new();
         {
             let shapes = data.shapes.lock().unwrap();
             for snapshot in solution.layout_snapshots.values() {
                 let mut placed_polygons = Vec::new();
+                let mut placed_sources = Vec::new();
                 for placed in snapshot.placed_items.values() {
                     let gel_idx = gel_indexes[placed.item_id as usize];
                     let original = &shapes[gel_idx];
@@ -271,8 +274,9 @@ impl Query for Nest {
                     let ty = placed.d_transf.translation.1.into_inner() as f64;
                     let rotated = original.rotate_around_point(degrees, pivot);
                     placed_polygons.push(rotated.translate(tx - pivot.x(), ty - pivot.y()));
+                    placed_sources.push(gel_idx);
                 }
-                per_sheet.push(placed_polygons);
+                per_sheet.push((placed_polygons, placed_sources));
             }
         }
 
@@ -281,17 +285,20 @@ impl Query for Nest {
         {
             let mut shapes = data.shapes.lock().unwrap();
             let mut depths = data.depths.lock().unwrap();
+            let mut store = data.shape_data.lock().unwrap();
             let mut groups = data.groups.lock().unwrap();
 
             groups.insert(set_group.clone(), Vec::new());
-            for (sheet_index, polygons) in per_sheet.iter().enumerate() {
+            for (sheet_index, (polygons, sources)) in per_sheet.iter().enumerate() {
                 write_result_slot(
                     &mut shapes,
                     &mut depths,
+                    &mut store,
                     &mut groups,
                     &set_group,
                     sheet_index,
                     polygons.clone(),
+                    SourceData::PerShape(sources),
                 );
             }
 
@@ -308,13 +315,17 @@ impl Query for Nest {
                         ]),
                         vec![],
                     );
+                    // The sheet outline is drawn here, not derived from any
+                    // shape on it, so it starts with no data of its own.
                     write_result_slot(
                         &mut shapes,
                         &mut depths,
+                        &mut store,
                         &mut groups,
                         sheets_group,
                         sheet_index,
                         vec![rect],
+                        SourceData::None,
                     );
                 }
             }

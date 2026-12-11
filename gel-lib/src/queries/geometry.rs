@@ -174,6 +174,7 @@ impl Query for Offset {
         offset_slot(
             &data.shapes,
             &data.depths,
+            &data.shape_data,
             &data.groups,
             &get_group,
             get_index,
@@ -208,6 +209,7 @@ impl Boolean {
         &self,
         data: &mut Data,
         op: fn(&MultiPolygon, &MultiPolygon, f64) -> MultiPolygon,
+        data_from: BooleanData,
     ) -> Result<(), String> {
         let get_group = resolve_template(data, &self.get_group, "get_group")?;
         let with_group = resolve_template(data, &self.with_group, "with_group")?;
@@ -219,6 +221,7 @@ impl Boolean {
         boolean_slot(
             &data.shapes,
             &data.depths,
+            &data.shape_data,
             &data.groups,
             &get_group,
             get_index,
@@ -227,6 +230,7 @@ impl Boolean {
             &set_group,
             set_index,
             op,
+            data_from,
         );
         Ok(())
     }
@@ -242,7 +246,8 @@ pub struct Union(pub Boolean);
 
 impl Query for Union {
     fn query(&mut self, data: &mut Data) -> Result<(), String> {
-        self.0.run(data, |a, b, f| Clipper::union(a, b, f))
+        // Both sides are content, so their data merges.
+        self.0.run(data, |a, b, f| Clipper::union(a, b, f), BooleanData::BothSides)
     }
 }
 
@@ -252,7 +257,12 @@ pub struct Intersect(pub Boolean);
 
 impl Query for Intersect {
     fn query(&mut self, data: &mut Data) -> Result<(), String> {
-        self.0.run(data, |a, b, f| Clipper::intersection(a, b, f))
+        // Clipping art to a window gives back the art, not the window.
+        self.0.run(
+            data,
+            |a, b, f| Clipper::intersection(a, b, f),
+            BooleanData::LeftOnly,
+        )
     }
 }
 
@@ -262,7 +272,12 @@ pub struct Difference(pub Boolean);
 
 impl Query for Difference {
     fn query(&mut self, data: &mut Data) -> Result<(), String> {
-        self.0.run(data, |a, b, f| Clipper::difference(a, b, f))
+        // What is cut away is a tool, not part of what is left.
+        self.0.run(
+            data,
+            |a, b, f| Clipper::difference(a, b, f),
+            BooleanData::LeftOnly,
+        )
     }
 }
 
@@ -314,6 +329,7 @@ impl Query for Copy {
         copy_slot(
             &data.shapes,
             &data.depths,
+            &data.shape_data,
             &data.groups,
             &get_group,
             get_index,

@@ -194,13 +194,72 @@ pub fn multipolygon_from_indices(shapes: &[Polygon], indices: &[usize]) -> Multi
 /// one slot, every other slot already under `out_label` is left
 /// alone. Returns how many shapes were written (0 if the op
 /// produced nothing, e.g. a shape collapsed entirely).
+/// Where a derived shape's data (fill, stroke, ...) comes from.
+///
+/// Geometry that is *computed* has no single source and starts empty; geometry
+/// that is *copied* or *arranged* carries its source's data, because a moved,
+/// nested or duplicated shape is still the same piece of art. Stating this at
+/// the call site is what stops a new instruction from silently emitting
+/// unstyled shapes - the failure `Data::sync_style_lengths` can only paper
+/// over after the fact.
+pub enum SourceData<'a> {
+    /// Created from nothing: an `AddShape` rectangle, a nest sheet outline.
+    None,
+    /// One source per result shape, in order - a true copy.
+    PerShape(&'a [usize]),
+    /// Every result shape gets all of these merged together.
+    Merged(&'a [usize]),
+}
+
+/// Which operands of a boolean op are *content*, as opposed to a tool.
+#[derive(Clone, Copy)]
+pub enum BooleanData {
+    /// `Intersect` and `Difference`: the result is the left operand, clipped.
+    /// The right operand is a boundary or a cutter - trimming art to a window
+    /// should give back the art, not the window.
+    LeftOnly,
+    /// `Union`: both sides are content, so both sides' data merge.
+    BothSides,
+}
+
+/// Merges `add` into `base` for a `Union`-style combine.
+///
+/// A key only `add` carries comes through. Two arrays combine as a *set* -
+/// deduped, so that folding a group into one shape is idempotent rather than
+/// an accumulator that repeats a value once per shape. Any other conflict
+/// leaves `base` as it is: the left operand (`get_group`) wins.
+pub fn merge_shape_data(
+    base: &mut serde_json::Map<String, serde_json::Value>,
+    add: &serde_json::Map<String, serde_json::Value>,
+) {
+    for (key, value) in add {
+        match base.get_mut(key) {
+            None => {
+                base.insert(key.clone(), value.clone());
+            }
+            Some(serde_json::Value::Array(existing)) => {
+                if let serde_json::Value::Array(extra) = value {
+                    for item in extra {
+                        if !existing.contains(item) {
+                            existing.push(item.clone());
+                        }
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+    }
+}
+
 pub fn write_result_slot(
     shapes: &mut Vec<Polygon>,
     depths: &mut Vec<usize>,
+    shape_data: &mut Vec<serde_json::Map<String, serde_json::Value>>,
     groups: &mut HashMap<String, Vec<Vec<usize>>>,
     out_label: &str,
     out_index: usize,
     polygons: Vec<Polygon>,
+    source: SourceData,
 ) -> usize {
     let start = shapes.len();
     let count = polygons.len();
@@ -212,6 +271,29 @@ pub fn write_result_slot(
     // tree, so 0 is the honest depth to give them (not a guess at
     // a "real" nesting level that doesn't apply here).
     depths.resize(shapes.len(), 0);
+    // `shape_data` is kept here for the same reason as `depths`, so that the
+    // two cannot drift apart. The difference is only in how they fail: a short
+    // `depths` panics, a short `shape_data` emits an unstyled shape in silence.
+    shape_data.resize(shapes.len(), serde_json::Map::new());
+    match source {
+        SourceData::None => {}
+        SourceData::PerShape(sources) => {
+            for (j, &src) in sources.iter().enumerate().take(count) {
+                let carried = shape_data.get(src).cloned().unwrap_or_default();
+                shape_data[start + j] = carried;
+            }
+        }
+        SourceData::Merged(sources) => {
+            let mut merged = serde_json::Map::new();
+            for &src in sources {
+                let from = shape_data.get(src).cloned().unwrap_or_default();
+                merge_shape_data(&mut merged, &from);
+            }
+            for j in 0..count {
+                shape_data[start + j] = merged.clone();
+            }
+        }
+    }
     let new_indices: Vec<usize> = (start..start + count).collect();
     let entry = groups.entry(out_label.to_string()).or_default();
     if entry.len() <= out_index {
@@ -490,6 +572,7 @@ pub fn join_type_from(name: &str, value: f64) -> geo_clipper::JoinType {
 pub fn offset_slot(
     shapes: &Arc<Mutex<Vec<Polygon>>>,
     depths: &Arc<Mutex<Vec<usize>>>,
+    shape_data: &Arc<Mutex<Vec<serde_json::Map<String, serde_json::Value>>>>,
     groups: &Arc<Mutex<HashMap<String, Vec<Vec<usize>>>>>,
     in_label: &str,
     in_index: usize,
@@ -502,6 +585,7 @@ pub fn offset_slot(
     use geo_clipper::Clipper;
     let mut shapes = shapes.lock().unwrap();
     let mut depths = depths.lock().unwrap();
+    let mut store = shape_data.lock().unwrap();
     let mut groups = groups.lock().unwrap();
     let indices = resolve_indices(&groups, in_label, in_index);
     let source = multipolygon_from_indices(&shapes, &indices);
@@ -511,19 +595,24 @@ pub fn offset_slot(
         geo_clipper::EndType::ClosedPolygon,
         clipper_factor(),
     );
+    // An offset is the same sign's outline, grown or shrunk - it keeps the
+    // sign's data. A slot holding several shapes merges them.
     write_result_slot(
         &mut shapes,
         &mut depths,
+        &mut store,
         &mut groups,
         out_label,
         out_index,
         result.0,
+        SourceData::Merged(&indices),
     )
 }
 
 pub fn boolean_slot(
     shapes: &Arc<Mutex<Vec<Polygon>>>,
     depths: &Arc<Mutex<Vec<usize>>>,
+    shape_data: &Arc<Mutex<Vec<serde_json::Map<String, serde_json::Value>>>>,
     groups: &Arc<Mutex<HashMap<String, Vec<Vec<usize>>>>>,
     a_label: &str,
     a_index: usize,
@@ -532,20 +621,30 @@ pub fn boolean_slot(
     out_label: &str,
     out_index: usize,
     op: fn(&MultiPolygon, &MultiPolygon, f64) -> MultiPolygon,
+    data_from: BooleanData,
 ) -> usize {
     let mut shapes = shapes.lock().unwrap();
     let mut depths = depths.lock().unwrap();
+    let mut store = shape_data.lock().unwrap();
     let mut groups = groups.lock().unwrap();
-    let a = multipolygon_from_indices(&shapes, &resolve_indices(&groups, a_label, a_index));
-    let b = multipolygon_from_indices(&shapes, &resolve_indices(&groups, b_label, b_index));
+    let a_indices = resolve_indices(&groups, a_label, a_index);
+    let b_indices = resolve_indices(&groups, b_label, b_index);
+    let a = multipolygon_from_indices(&shapes, &a_indices);
+    let b = multipolygon_from_indices(&shapes, &b_indices);
     let result = op(&a, &b, clipper_factor());
+    let sources: Vec<usize> = match data_from {
+        BooleanData::LeftOnly => a_indices,
+        BooleanData::BothSides => a_indices.into_iter().chain(b_indices).collect(),
+    };
     write_result_slot(
         &mut shapes,
         &mut depths,
+        &mut store,
         &mut groups,
         out_label,
         out_index,
         result.0,
+        SourceData::Merged(&sources),
     )
 }
 
@@ -579,6 +678,7 @@ pub fn flatten_slot(
 pub fn copy_slot(
     shapes: &Arc<Mutex<Vec<Polygon>>>,
     depths: &Arc<Mutex<Vec<usize>>>,
+    shape_data: &Arc<Mutex<Vec<serde_json::Map<String, serde_json::Value>>>>,
     groups: &Arc<Mutex<HashMap<String, Vec<Vec<usize>>>>>,
     in_label: &str,
     in_index: usize,
@@ -587,16 +687,21 @@ pub fn copy_slot(
 ) -> usize {
     let mut shapes = shapes.lock().unwrap();
     let mut depths = depths.lock().unwrap();
+    let mut store = shape_data.lock().unwrap();
     let mut groups = groups.lock().unwrap();
     let indices = resolve_indices(&groups, in_label, in_index);
     let copies: Vec<Polygon> = indices.iter().map(|&i| shapes[i].clone()).collect();
+    // A duplicate is the same art twice over, so each copy keeps its own
+    // source's data rather than one merged set across the slot.
     write_result_slot(
         &mut shapes,
         &mut depths,
+        &mut store,
         &mut groups,
         out_label,
         out_index,
         copies,
+        SourceData::PerShape(&indices),
     )
 }
 
@@ -1532,6 +1637,7 @@ impl Data {
                 let shapes = shapes.clone();
                 let depths = depths.clone();
                 let groups = groups.clone();
+                let shape_data = shape_data.clone();
                 let _ = context.register_global_callable(
                     "offset".into(),
                     0,
@@ -1610,7 +1716,7 @@ impl Data {
                             }
 
                             let count = offset_slot(
-                                &shapes, &depths, &groups,
+                                &shapes, &depths, &shape_data, &groups,
                                 &in_label, in_index, &out_label, out_index,
                                 distance, &join_type_name, join_type_value,
                             );
@@ -1624,9 +1730,11 @@ impl Data {
                 fn boolean_op(
                     shapes: &Arc<Mutex<Vec<Polygon>>>,
                     depths: &Arc<Mutex<Vec<usize>>>,
+                    shape_data: &Arc<Mutex<Vec<serde_json::Map<String, serde_json::Value>>>>,
                     groups: &Arc<Mutex<HashMap<String, Vec<Vec<usize>>>>>,
                     args: &[JsValue],
                     op: fn(&MultiPolygon, &MultiPolygon, f64) -> MultiPolygon,
+                    data_from: BooleanData,
                 ) -> JsResult<JsValue> {
                     let mut iter = args.iter().peekable();
                     let Some(a_label) = take_label(&mut iter) else {
@@ -1643,8 +1751,8 @@ impl Data {
                     let out_index = take_optional_index(&mut iter);
 
                     let count = boolean_slot(
-                        shapes, depths, groups, &a_label, a_index, &b_label, b_index, &out_label,
-                        out_index, op,
+                        shapes, depths, shape_data, groups, &a_label, a_index, &b_label, b_index,
+                        &out_label, out_index, op, data_from,
                     );
                     JsResult::Ok(JsValue::new(count as i64))
                 }
@@ -1653,14 +1761,21 @@ impl Data {
                     let shapes = shapes.clone();
                     let depths = depths.clone();
                     let groups = groups.clone();
+                    let shape_data = shape_data.clone();
                     let _ = context.register_global_callable(
                         "union".into(),
                         0,
                         NativeFunction::from_closure(
                             move |_this: &JsValue, args: &[JsValue], _context: &mut Context| {
-                                boolean_op(&shapes, &depths, &groups, args, |a, b, f| {
-                                    Clipper::union(a, b, f)
-                                })
+                                boolean_op(
+                                    &shapes,
+                                    &depths,
+                                    &shape_data,
+                                    &groups,
+                                    args,
+                                    |a, b, f| Clipper::union(a, b, f),
+                                    BooleanData::BothSides,
+                                )
                             },
                         ),
                     );
@@ -1670,14 +1785,21 @@ impl Data {
                     let shapes = shapes.clone();
                     let depths = depths.clone();
                     let groups = groups.clone();
+                    let shape_data = shape_data.clone();
                     let _ = context.register_global_callable(
                         "intersect".into(),
                         0,
                         NativeFunction::from_closure(
                             move |_this: &JsValue, args: &[JsValue], _context: &mut Context| {
-                                boolean_op(&shapes, &depths, &groups, args, |a, b, f| {
-                                    Clipper::intersection(a, b, f)
-                                })
+                                boolean_op(
+                                    &shapes,
+                                    &depths,
+                                    &shape_data,
+                                    &groups,
+                                    args,
+                                    |a, b, f| Clipper::intersection(a, b, f),
+                                    BooleanData::LeftOnly,
+                                )
                             },
                         ),
                     );
@@ -1687,14 +1809,21 @@ impl Data {
                     let shapes = shapes.clone();
                     let depths = depths.clone();
                     let groups = groups.clone();
+                    let shape_data = shape_data.clone();
                     let _ = context.register_global_callable(
                         "difference".into(),
                         0,
                         NativeFunction::from_closure(
                             move |_this: &JsValue, args: &[JsValue], _context: &mut Context| {
-                                boolean_op(&shapes, &depths, &groups, args, |a, b, f| {
-                                    Clipper::difference(a, b, f)
-                                })
+                                boolean_op(
+                                    &shapes,
+                                    &depths,
+                                    &shape_data,
+                                    &groups,
+                                    args,
+                                    |a, b, f| Clipper::difference(a, b, f),
+                                    BooleanData::LeftOnly,
+                                )
                             },
                         ),
                     );
@@ -1805,5 +1934,49 @@ mod precision_tests {
     fn a_grid_that_cannot_reach_a_thousand_inches_is_refused() {
         assert!(check_clipper_factor(2_000_000.0).is_err());
         assert!(check_clipper_factor(1_000_000.0).is_ok());
+    }
+
+    /// The `Union` rule: a key only the right side has comes through, two
+    /// arrays combine as a set, and any other conflict leaves the left alone.
+    #[test]
+    fn union_merges_data_with_the_left_side_winning() {
+        let mut left = serde_json::Map::new();
+        left.insert("fill".into(), serde_json::json!("red"));
+        left.insert("layers".into(), serde_json::json!(["cut"]));
+
+        let mut right = serde_json::Map::new();
+        right.insert("fill".into(), serde_json::json!("blue"));
+        right.insert("layers".into(), serde_json::json!(["cut", "score"]));
+        right.insert("stroke".into(), serde_json::json!("black"));
+
+        merge_shape_data(&mut left, &right);
+
+        assert_eq!(left.get("fill"), Some(&serde_json::json!("red")), "left wins");
+        assert_eq!(
+            left.get("stroke"),
+            Some(&serde_json::json!("black")),
+            "a key only the right side has comes through"
+        );
+        assert_eq!(
+            left.get("layers"),
+            Some(&serde_json::json!(["cut", "score"])),
+            "arrays combine as a set - `cut` is not repeated"
+        );
+    }
+
+    /// Folding a group into one shape merges every member in turn. Without
+    /// the set rule that would append a value once per shape, so a group of
+    /// 200 signs would carry `layers: ["cut", "cut", ... ]`.
+    #[test]
+    fn merging_the_same_data_again_changes_nothing() {
+        let mut base = serde_json::Map::new();
+        base.insert("layers".into(), serde_json::json!(["cut"]));
+        let add = base.clone();
+
+        for _ in 0..5 {
+            merge_shape_data(&mut base, &add);
+        }
+
+        assert_eq!(base.get("layers"), Some(&serde_json::json!(["cut"])));
     }
 }
